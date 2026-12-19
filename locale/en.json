@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Model roles",
+    "description": "Adds an optional Multi-model roles model to the model picker. Select it in a chat to use a primary model with optional execution, vision, and image-generation roles. Leave any role unset to disable its tool and use the primary model alone; normal chats can keep using one model.",
+    "detail": "docs/DETAIL.md"
+  }
+}

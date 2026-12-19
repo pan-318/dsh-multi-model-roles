@@ -1,0 +1,18 @@
+- insert:
+    - id: model-roles
+      name: 'dsh-multi-model-roles'
+      config:
+        roles:
+          primary:
+            provider: ''
+            model: ''
+          worker:
+            provider: ''
+            model: ''
+          vision:
+            provider: ''
+            model: ''
+          image:
+            providerId: ''
+            model: ''
+        imageProviders: []

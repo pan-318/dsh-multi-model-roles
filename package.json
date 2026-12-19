@@ -1,0 +1,57 @@
+{
+  "name": "dsh-multi-model-roles",
+  "version": "0.7.0",
+  "description": "Adds a selectable Multi-model roles model to the DSH model picker for delegated execution, image analysis, and image generation.",
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "model-roles",
+    "multi-model",
+    "image-generation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pan-318/dsh-multi-model-roles.git"
+  },
+  "homepage": "https://github.com/pan-318/dsh-multi-model-roles#readme",
+  "bugs": {
+    "url": "https://github.com/pan-318/dsh-multi-model-roles/issues"
+  },
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings-models"
+      ]
+    }
+  }
+}
