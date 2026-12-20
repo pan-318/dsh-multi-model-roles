@@ -49,12 +49,15 @@ window.__ModuleLoader__.load({
         dockCancel: 'Cancel',
         dockLoading: 'Checking multi-model roles...',
         execModeLabel: 'Execution mode',
-        execModeHint: 'Applies to every later delegation in this session; switching takes effect immediately.',
-        execModeChanged: 'Execution mode: {mode}',
         execMode_auto: 'Auto',
         execMode_single: 'Single task',
         execMode_batch: 'Batch delegation',
         execMode_mission: 'Mission mode',
+        execModeLoading: 'Loading…',
+        execMode_autoHelp: 'The primary model chooses delegate_task, delegate_tasks, or run_mission.',
+        execMode_singleHelp: 'Only delegate_task is allowed; delegate_tasks and run_mission are rejected.',
+        execMode_batchHelp: 'Only delegate_tasks is allowed; list the tasks and depends_on first.',
+        execMode_missionHelp: 'Only run_mission is allowed; it plans the DAG internally.',
         testCostNote: 'Sends a real request and may cost a small amount.',
         primaryLabel: 'Primary model',
         primaryHelp: 'Used for planning and acceptance when this chat selects Multi-model roles in the model picker. A primary model is required.',
@@ -247,12 +250,15 @@ window.__ModuleLoader__.load({
         dockCancel: '取消',
         dockLoading: '正在检查多模型分工…',
         execModeLabel: '执行模式',
-        execModeHint: '对当前会话后续所有委派持续生效，切换即时生效。',
-        execModeChanged: '执行模式：{mode}',
         execMode_auto: '自动',
         execMode_single: '单任务',
         execMode_batch: '批量委派',
         execMode_mission: '任务模式',
+        execModeLoading: '加载中…',
+        execMode_autoHelp: '主力模型自行选择 delegate_task、delegate_tasks 或 run_mission。',
+        execMode_singleHelp: '只允许 delegate_task；delegate_tasks 和 run_mission 会被拒绝。',
+        execMode_batchHelp: '只允许 delegate_tasks；调用前先列出任务列表和 depends_on。',
+        execMode_missionHelp: '只允许 run_mission；由它内部规划任务 DAG。',
         testCostNote: '将发送真实请求，可能产生少量费用。',
         primaryLabel: '主力模型',
         primaryHelp: '当对话在模型列表中选择「多模型分工」时，用这个模型规划和验收。必须选择主力模型。',
@@ -832,6 +838,109 @@ window.__ModuleLoader__.load({
       }
     `
 
+    const MENU_STYLE = `
+      .dsh-mr-mode-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        box-sizing: border-box;
+        width: 100%;
+        height: 34px;
+        padding: 0 8px;
+        border: 0;
+        border-radius: var(--dsw-radius-md);
+        background: transparent;
+        color: var(--dsw-alias-label-primary);
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 400;
+        line-height: 20px;
+        text-align: start;
+        cursor: pointer;
+      }
+      .dsh-mr-mode-row:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .dsh-mr-mode-row:focus-visible {
+        outline: none;
+        background: var(--dsw-alias-interactive-bg-hover);
+      }
+      .dsh-mr-mode-row-label {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+      .dsh-mr-mode-row-state,
+      .dsh-mr-mode-chevron {
+        flex: none;
+        color: var(--dsw-alias-label-tertiary);
+      }
+      .dsh-mr-mode-chevron {
+        font-size: 14px;
+        line-height: 1;
+      }
+      .dsh-mr-mode-pane {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+      .dsh-mr-mode-option {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 34px;
+        padding: 0 8px;
+        border: 0;
+        border-radius: var(--dsw-radius-md);
+        background: transparent;
+        color: var(--dsw-alias-label-primary);
+        font-family: inherit;
+        font-size: 13px;
+        line-height: 20px;
+        text-align: start;
+        cursor: pointer;
+      }
+      .dsh-mr-mode-option:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .dsh-mr-mode-option:focus-visible {
+        outline: none;
+        background: var(--dsw-alias-interactive-bg-hover);
+      }
+      .dsh-mr-mode-option-label {
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .dsh-mr-mode-option-check {
+        flex: none;
+        width: 14px;
+        text-align: center;
+        color: var(--dsw-alias-label-primary);
+        font-size: 12px;
+      }
+      .dsh-mr-mode-description {
+        margin: 0;
+        padding: 4px 8px;
+        color: var(--dsw-alias-label-secondary);
+        font-size: 12px;
+        line-height: 18px;
+        overflow-wrap: anywhere;
+      }
+      @media (hover: hover) {
+        .dsh-mr-mode-row:not(:disabled):hover,
+        .dsh-mr-mode-option:not(:disabled):hover {
+          background: var(--dsw-alias-interactive-bg-hover);
+        }
+      }
+    `
+
     async function requestJson(pathname, options) {
       let response
       try {
@@ -869,6 +978,137 @@ window.__ModuleLoader__.load({
         throw error
       }
       return body
+    }
+
+    const EXECUTION_MODE_NAMES = ['auto', 'single', 'batch', 'mission']
+    const executionModeCache = new Map()
+
+    function rememberExecutionMode(sessionId, mode) {
+      if (sessionId === undefined || sessionId === null) return
+      if (typeof mode !== 'string' || !EXECUTION_MODE_NAMES.includes(mode)) return
+      executionModeCache.set(String(sessionId), mode)
+    }
+
+    function useExecutionMode(sessionId, enabled) {
+      const key = sessionId === undefined || sessionId === null ? '' : String(sessionId)
+      const [mode, setMode] = React.useState(() => executionModeCache.get(key) ?? 'auto')
+      const [loaded, setLoaded] = React.useState(() => executionModeCache.has(key))
+      const refresh = React.useCallback(async () => {
+        if (!enabled || sessionId === undefined || sessionId === null) return
+        try {
+          const next = await requestJson(`/session-state?sessionId=${encodeURIComponent(sessionId)}`)
+          const nextMode = typeof next.executionMode === 'string' ? next.executionMode : 'auto'
+          rememberExecutionMode(sessionId, nextMode)
+          setMode(nextMode)
+          setLoaded(true)
+        } catch {
+          setLoaded(true)
+        }
+      }, [enabled, key, sessionId])
+      React.useEffect(() => {
+        if (!enabled) return undefined
+        void refresh()
+        const onChanged = event => {
+          const changed = event?.detail?.sessionId
+          if (changed !== undefined && changed !== null && String(changed) !== key) return
+          void refresh()
+        }
+        window.addEventListener('dsh-model-roles:mode-changed', onChanged)
+        return () => window.removeEventListener('dsh-model-roles:mode-changed', onChanged)
+      }, [enabled, key, refresh])
+      const applyMode = React.useCallback(nextMode => {
+        rememberExecutionMode(key, nextMode)
+        setMode(nextMode)
+        setLoaded(true)
+      }, [key])
+      return { mode, loaded, applyMode, refresh }
+    }
+
+    function ModeMenuRow(props) {
+      const t = props.t
+      const sessionId = props.sessionId
+      const selection = typeof props.useProjection === 'function'
+        ? props.useProjection('modelSelection')
+        : undefined
+      const current = selection?.next ?? selection?.lastUsed ?? null
+      const isVirtual = current !== null
+        && current.provider === 'model-roles'
+        && current.model === 'multi'
+      const addressedChild = typeof props.useSession === 'function'
+        ? props.useSession(snapshot => snapshot.subagent !== null)
+        : false
+      const listedChild = typeof props.useSessions === 'function'
+        ? props.useSessions(state => state.byId?.[sessionId]?.origin === 'subagent')
+        : false
+      const enabled = isVirtual && !addressedChild && !listedChild
+      const { mode, loaded } = useExecutionMode(sessionId, enabled)
+      if (!enabled) return null
+      return h(React.Fragment, null,
+        h('style', null, MENU_STYLE),
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'dsh-mr-mode-row',
+          'data-model-menu-pane': 'model-roles-mode',
+          disabled: props.locked === true,
+          onClick: () => props.openPane({ key: 'model-roles-mode', title: t('execModeLabel') }),
+        },
+        h('span', { className: 'dsh-mr-mode-row-label' }, t('execModeLabel')),
+        h('span', { className: 'dsh-mr-mode-row-state' }, loaded ? t(`execMode_${mode}`) : t('execModeLoading')),
+        h('span', { className: 'dsh-mr-mode-chevron', 'aria-hidden': 'true' }, '›')))
+    }
+
+    function ModeMenuPane(props) {
+      const t = props.t
+      const sessionId = props.sessionId
+      const addressedChild = typeof props.useSession === 'function'
+        ? props.useSession(snapshot => snapshot.subagent !== null)
+        : false
+      const listedChild = typeof props.useSessions === 'function'
+        ? props.useSessions(state => state.byId?.[sessionId]?.origin === 'subagent')
+        : false
+      const enabled = !addressedChild && !listedChild
+      const { mode, loaded, applyMode } = useExecutionMode(sessionId, enabled)
+      const [pending, setPending] = React.useState('')
+      if (!enabled) return null
+      const choose = nextMode => {
+        if (pending !== '' || props.locked === true || nextMode === mode) return
+        setPending(nextMode)
+        void requestJson('/session-mode', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, mode: nextMode }),
+        }).then(result => {
+          const saved = typeof result.mode === 'string' ? result.mode : nextMode
+          applyMode(saved)
+          try {
+            window.dispatchEvent(new CustomEvent('dsh-model-roles:mode-changed', {
+              detail: { sessionId, mode: saved },
+            }))
+          } catch {
+            // The menu row refreshes from its own request when available.
+          }
+        }, error => {
+          props.reportFailure(errorText(t, error))
+        }).finally(() => {
+          setPending('')
+        })
+      }
+      return h('div', { className: 'dsh-mr-mode-pane' },
+        h('style', null, MENU_STYLE),
+        ...EXECUTION_MODE_NAMES.map(name => h('button', {
+          key: name,
+          type: 'button',
+          role: 'menuitemradio',
+          'aria-checked': mode === name,
+          autoFocus: name === mode && loaded,
+          className: `dsh-mr-mode-option${mode === name ? ' dsh-mr-mode-option--selected' : ''}`,
+          disabled: props.locked === true || pending !== '' || !loaded,
+          onClick: () => choose(name),
+        },
+        h('span', { className: 'dsh-mr-mode-option-label' }, t(`execMode_${name}`)),
+        h('span', { className: 'dsh-mr-mode-option-check', 'aria-hidden': 'true' }, mode === name ? '✓' : ''))),
+        h('p', { className: 'dsh-mr-mode-description' }, t(`execMode_${mode}Help`)))
     }
 
     function routeValue(route) {
@@ -931,7 +1171,7 @@ window.__ModuleLoader__.load({
       const selection = typeof props.useProjection === 'function'
         ? props.useProjection('modelSelection')
         : undefined
-      const current = selection?.pending ?? selection?.lastUsed ?? null
+      const current = selection?.next ?? selection?.lastUsed ?? null
       const currentKey = current === null
         ? ''
         : `${current.provider}\u0000${current.model}\u0000${current.reasoningEffort ?? ''}`
@@ -948,6 +1188,9 @@ window.__ModuleLoader__.load({
         if (!sessionId) return
         try {
           const next = await requestJson(`/session-state?sessionId=${encodeURIComponent(sessionId)}`)
+          if (next && typeof next.executionMode === 'string') {
+            rememberExecutionMode(sessionId, next.executionMode)
+          }
           setState(next)
         } catch {
           setState(null)
@@ -968,10 +1211,9 @@ window.__ModuleLoader__.load({
       const isVirtual = current !== null
         ? current.provider === 'model-roles' && current.model === 'multi'
         : state?.isVirtual === true
-      const showModeControl = isVirtual && state !== null
       const showNoPrimary = isVirtual && state !== null && state.primaryConfigured === false
       const showResume = !isVirtual && state !== null && state.resumePrompt === true
-      if (!showModeControl && !showResume) return null
+      if (!showNoPrimary && !showResume) return null
 
       async function openPrimaryPicker() {
         setExpanded(true)
@@ -1058,28 +1300,6 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function changeMode(mode) {
-        if (!sessionId || busy !== '') return
-        setBusy('mode')
-        setError('')
-        setNotice('')
-        try {
-          const result = await requestJson('/session-mode', {
-            method: 'PUT',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId, mode }),
-          })
-          const nextMode = typeof result.mode === 'string' ? result.mode : mode
-          setState(previous => previous === null ? previous : { ...previous, executionMode: nextMode })
-          setNotice(t('execModeChanged').replace('{mode}', t(`execMode_${nextMode}`)))
-        } catch (err) {
-          setError(errorText(t, err))
-          await loadState()
-        } finally {
-          setBusy('')
-        }
-      }
-
       const groups = catalog?.groups ?? []
       const primaryButton = 'dsh-mr-button dsh-mr-button--primary'
       return h('div', {
@@ -1088,49 +1308,33 @@ window.__ModuleLoader__.load({
         'aria-label': t('title'),
       },
       h('style', null, STYLE),
-      showModeControl ? h('div', { className: 'dsh-mr-dock-row' },
-        h('span', { className: 'dsh-mr-label', style: { margin: 0 } }, t('execModeLabel')),
-        h('select', {
-          id: 'dsh-mr-execution-mode',
-          className: 'dsh-mr-select',
-          value: state.executionMode ?? 'auto',
-          disabled: busy !== '',
-          'aria-label': t('execModeLabel'),
-          onChange: event => { void changeMode(event.target.value) },
-        },
-        ...['auto', 'single', 'batch', 'mission'].map(mode => h('option', { key: mode, value: mode }, t(`execMode_${mode}`)))),
-        h('span', { className: 'dsh-mr-help', style: { margin: 0 } }, t('execModeHint'))) : null,
-      showNoPrimary || showResume
-        ? h('div', { className: 'dsh-mr-dock-text' }, showNoPrimary ? t('dockNoPrimary') : t('dockResumePrompt'))
-        : null,
-      showNoPrimary || showResume
-        ? h('div', { className: 'dsh-mr-actions' },
-          showNoPrimary
-            ? h('button', {
+      h('div', { className: 'dsh-mr-dock-text' }, showNoPrimary ? t('dockNoPrimary') : t('dockResumePrompt')),
+      h('div', { className: 'dsh-mr-actions' },
+        showNoPrimary
+          ? h('button', {
+            className: primaryButton,
+            type: 'button',
+            disabled: busy !== '',
+            onClick: expanded
+              ? () => { setExpanded(false); setError(''); setNotice('') }
+              : openPrimaryPicker,
+          }, expanded ? t('dockCancel') : t('dockGoSettings'))
+          : [
+            h('button', {
+              key: 'restore',
               className: primaryButton,
               type: 'button',
               disabled: busy !== '',
-              onClick: expanded
-                ? () => { setExpanded(false); setError(''); setNotice('') }
-                : openPrimaryPicker,
-            }, expanded ? t('dockCancel') : t('dockGoSettings'))
-            : [
-              h('button', {
-                key: 'restore',
-                className: primaryButton,
-                type: 'button',
-                disabled: busy !== '',
-                onClick: restore,
-              }, busy === 'restore' ? t('saving') : t('dockResume')),
-              h('button', {
-                key: 'dismiss',
-                className: 'dsh-mr-button',
-                type: 'button',
-                disabled: busy !== '',
-                onClick: dismissResume,
-              }, t('dockDismiss')),
-            ])
-        : null,
+              onClick: restore,
+            }, busy === 'restore' ? t('saving') : t('dockResume')),
+            h('button', {
+              key: 'dismiss',
+              className: 'dsh-mr-button',
+              type: 'button',
+              disabled: busy !== '',
+              onClick: dismissResume,
+            }, t('dockDismiss')),
+          ]),
       showNoPrimary && expanded ? h('div', { className: 'dsh-mr-dock-row' },
         h('select', {
           className: 'dsh-mr-select',
@@ -2043,6 +2247,18 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({ t, selectVirtualModel }),
         }, DockPanel))
+        ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+          name: 'conversation.input.model.options',
+          id: 'model-roles-mode',
+          order: 20,
+          label: () => t('execModeLabel'),
+          locale: NS,
+        }, ModeMenuRow))
+        ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
+          name: 'conversation.input.model.pane',
+          key: 'model-roles-mode',
+          locale: NS,
+        }, ModeMenuPane))
       },
     }
   },

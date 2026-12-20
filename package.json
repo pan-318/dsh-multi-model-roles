@@ -1,6 +1,6 @@
 {
   "name": "dsh-multi-model-roles",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "Adds a selectable Multi-model roles model to the DSH model picker with thinking-effort controls, session-scoped execution modes (auto, single task, batch delegation, mission mode), tool-calling probes, task DAG delegation, automatic mission planning and result synthesis, token usage summaries, session-scoped vision cache, image analysis, and image generation. Image generation supports OpenAI Images, custom JSON/multipart vendors, async task polling, ComfyUI workflows, reference images, and common response shapes.",
   "keywords": [
     "deepseek",
