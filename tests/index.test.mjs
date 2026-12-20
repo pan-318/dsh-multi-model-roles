@@ -7,6 +7,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 
 import {
+  __testing,
   apply,
   CUSTOM_IMAGE_API_TYPE,
   detectImageMediaType,
@@ -173,9 +174,30 @@ function createHarness(config, overrides = {}) {
       resolveMaxDepth() {
         return overrides.hostMaxDepth ?? 3
       },
+      capacityOf() {
+        return overrides.capacity ?? { running: 0, limit: 4 }
+      },
       async startActivation(request) {
         activations.push(request)
-        return { name: 'worker-1' }
+        if (overrides.startActivation !== undefined) return overrides.startActivation(request, activations.length - 1)
+        const name = `worker-${activations.length}`
+        return {
+          name,
+          childId: `child-${activations.length}`,
+          result: Promise.resolve({
+            stopReason: 'completed',
+            output: [{ type: 'text', text: 'done' }],
+            structured: {
+              summary: 'done',
+              findings: [],
+              changedFiles: [],
+              tests: [],
+              confidence: 'high',
+              blockers: [],
+            },
+          }),
+          dispose: async () => {},
+        }
       },
     },
     llm: {
@@ -280,7 +302,7 @@ test('normalizes role config and image endpoints', () => {
     ],
   })
   assert.deepEqual(normalized.roles.primary, { provider: 'deepseek', model: 'planner' })
-  assert.deepEqual(normalized.roles.vision, { provider: '', model: '' })
+  assert.deepEqual(normalized.roles.vision, { provider: '', model: '', reasoningEffort: '' })
   assert.equal(normalized.imageProviders.length, 1)
   assert.equal(normalized.imageProviders[0].label, 'Images')
   assert.equal(imageGenerationEndpoint('https://api.openai.com/v1/'), 'https://api.openai.com/v1/images/generations')
@@ -299,7 +321,7 @@ test('delegate_task starts a fresh worker on the configured execution route', as
   const config = {
     roles: {
       primary: { provider: 'p', model: 'text' },
-      worker: { provider: 'cheap', model: 'worker-model' },
+      worker: { provider: 'cheap', model: 'worker-model', reasoningEffort: 'high' },
       vision: { provider: '', model: '' },
       image: { providerId: '', model: '' },
     },
@@ -317,7 +339,7 @@ test('delegate_task starts a fresh worker on the configured execution route', as
   assert.equal(harness.activations.length, 1)
   const request = harness.activations[0]
   assert.equal(request.provider, 'spawn')
-  assert.deepEqual(request.agentOptions, { provider: 'cheap', model: 'worker-model' })
+  assert.deepEqual(request.agentOptions, { provider: 'cheap', model: 'worker-model', reasoningEffort: 'high' })
   assert.equal(request.maxDepth, 1)
   assert.deepEqual(request.prompt, [{ type: 'text', text: 'Fix the parser bug in src/parser.js and run npm test.' }])
 })
@@ -345,7 +367,7 @@ test('unselected roles provide no extra tools while the virtual model still uses
   assert.equal(harness.activations.length, 0)
 })
 
-test('each selected role registers only its own tool', () => {
+test('each selected role registers only its own role tools', () => {
   const config = {
     roles: {
       primary: { provider: 'p', model: 'text' },
@@ -356,8 +378,8 @@ test('each selected role registers only its own tool', () => {
     imageProviders: [],
   }
   const harness = createHarness(config)
-  assert.deepEqual([...harness.definitions.keys()], ['delegate_task'])
-  assert.deepEqual(harness.lead.record.deny, ['delegate_task'])
+  assert.deepEqual([...harness.definitions.keys()], ['delegate_task', 'delegate_tasks', 'run_mission'])
+  assert.deepEqual(harness.lead.record.deny, ['delegate_task', 'delegate_tasks', 'run_mission'])
   assert.equal(harness.guards[0]({ name: 'analyze_image', agent: harness.lead }), undefined)
 })
 
@@ -369,7 +391,7 @@ test('analyze_image returns text and reuses the in-memory result for an identica
       roles: {
         primary: { provider: '', model: '' },
         worker: { provider: '', model: '' },
-        vision: { provider: 'p', model: 'picture' },
+        vision: { provider: 'p', model: 'picture', reasoningEffort: 'medium' },
         image: { providerId: '', model: '' },
       },
       imageProviders: [],
@@ -385,6 +407,7 @@ test('analyze_image returns text and reuses the in-memory result for an identica
     const sent = harness.streamCalls[0]
     assert.equal(sent.provider, 'p')
     assert.equal(sent.model, 'picture')
+    assert.equal(sent.reasoningEffort, 'medium')
     assert.equal(sent.messages[0].content[1].type, 'image')
     assert.equal(sent.messages[0].content[1].attachment.mediaType, 'image/png')
     assert.equal('attachment' in sent.messages[0].content[0], false)
@@ -479,6 +502,54 @@ test('state route keeps all models selectable for vision, including models witho
   assert.equal(harness.edits[0].roles.vision.model, 'text')
 })
 
+test('state exposes model reasoning efforts and role saving validates the selected effort', async () => {
+  const harness = createHarness({ roles: {}, imageProviders: [] }, {
+    resolveInfo: async (provider, model) => ({
+      provider,
+      id: model,
+      name: model,
+      inputModalities: model === 'picture' ? ['text', 'image'] : ['text'],
+      ...(model === 'text' ? {
+        reasoning: {
+          efforts: [
+            { id: 'low', name: 'Low' },
+            { id: 'high', name: 'High' },
+          ],
+          defaultEffort: 'high',
+        },
+      } : {}),
+    }),
+  })
+  const route = harness.routes[0]
+  const state = await callRoute(route, 'GET', '/model-roles/api/state')
+  const textModel = state.body.catalog.groups[0].models.find(model => model.id === 'text')
+  assert.deepEqual(textModel.reasoning.efforts.map(effort => effort.id), ['low', 'high'])
+  assert.equal(textModel.reasoning.defaultEffort, 'high')
+
+  const rejected = await callRoute(route, 'PUT', '/model-roles/api/roles', {
+    roles: {
+      primary: { provider: 'p', model: 'text' },
+      worker: { provider: 'p', model: 'text', reasoningEffort: 'ultra' },
+      vision: { provider: '', model: '' },
+      image: { providerId: '', model: '' },
+    },
+  })
+  assert.equal(rejected.status, 400)
+  assert.equal(rejected.body.code, 'unsupported_reasoning_effort')
+  assert.equal(harness.edits.length, 0)
+
+  const accepted = await callRoute(route, 'PUT', '/model-roles/api/roles', {
+    roles: {
+      primary: { provider: 'p', model: 'text' },
+      worker: { provider: 'p', model: 'text', reasoningEffort: 'high' },
+      vision: { provider: '', model: '' },
+      image: { providerId: '', model: '' },
+    },
+  })
+  assert.equal(accepted.status, 200)
+  assert.equal(harness.edits[0].roles.worker.reasoningEffort, 'high')
+})
+
 test('analyze_image fails explicitly when the chosen vision model lacks image input', async () => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'dsh-model-roles-vision-fail-'))
   try {
@@ -557,7 +628,7 @@ test('role tools follow the selected virtual model', () => {
   })
   const virtual = { provider: VIRTUAL_PROVIDER, model: VIRTUAL_MODEL }
   assert.equal(harness.lead.record.restricted, true)
-  assert.deepEqual(harness.lead.record.deny, ['delegate_task', 'analyze_image', 'generate_image'])
+  assert.deepEqual(harness.lead.record.deny, ['delegate_task', 'delegate_tasks', 'run_mission', 'analyze_image', 'generate_image'])
   assert.match(harness.guards[0]({ name: 'delegate_task', agent: harness.lead }), /only when this chat uses/)
   assert.equal(harness.guards[0]({ name: 'read', agent: harness.lead }), undefined)
 
@@ -774,4 +845,313 @@ test('image API test endpoint sends a real request, reports success, and redacts
   } finally {
     await new Promise(resolve => server.close(resolve))
   }
+})
+
+test('task graph validation rejects duplicate ids, unknown dependencies, self-dependencies, and cycles', () => {
+  const task = (id, depends_on = []) => ({ id, description: id, prompt: `Do ${id}`, depends_on })
+  assert.throws(
+    () => __testing.validateTaskGraph([task('a'), task('a')]),
+    /Duplicate task id/,
+  )
+  assert.throws(
+    () => __testing.validateTaskGraph([task('a', ['missing'])]),
+    /unknown task/,
+  )
+  assert.throws(
+    () => __testing.validateTaskGraph([task('a', ['a'])]),
+    /cannot depend on itself/,
+  )
+  assert.throws(
+    () => __testing.validateTaskGraph([task('a', ['b']), task('b', ['a'])]),
+    /cycle/,
+  )
+  assert.throws(
+    () => __testing.validateTaskGraph([task('a'), task('b'), task('c'), task('d')], 3),
+    /At most 3 tasks/,
+  )
+})
+
+test('delegate_tasks runs independent workers in parallel, respects dependencies, and collects structured results', async () => {
+  const config = {
+    roles: {
+      primary: { provider: 'p', model: 'text' },
+      worker: { provider: 'p', model: 'text', reasoningEffort: 'high' },
+      vision: { provider: '', model: '' },
+      image: { providerId: '', model: '' },
+    },
+    imageProviders: [],
+  }
+  const events = []
+  const descriptionToId = { A: 'a', B: 'b', C: 'c' }
+  let running = 0
+  let maximumRunning = 0
+  let disposed = 0
+  const harness = createHarness(config, {
+    capacity: { running: 0, limit: 4 },
+    startActivation: async (request) => {
+      const description = request.label
+      const id = descriptionToId[description] ?? description
+      events.push(`start:${description}`)
+      running += 1
+      maximumRunning = Math.max(maximumRunning, running)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      running -= 1
+      events.push(`end:${description}`)
+      return {
+        name: `worker-${id}`,
+        childId: `child-${id}`,
+        result: Promise.resolve({
+          stopReason: 'completed',
+          output: [],
+          structured: {
+            summary: `done ${description}`,
+            findings: [`finding ${description}`],
+            changedFiles: [`file-${id}.js`],
+            tests: ['unit'],
+            confidence: 'high',
+            blockers: [],
+          },
+        }),
+        dispose: async () => { disposed += 1 },
+      }
+    },
+  })
+  const tool = harness.definitions.get('delegate_tasks')
+  const result = await tool.execute({
+    tasks: [
+      { id: 'a', description: 'A', prompt: 'Do A' },
+      { id: 'b', description: 'B', prompt: 'Do B' },
+      { id: 'c', description: 'C', prompt: 'Do C', depends_on: ['a', 'b'] },
+    ],
+  }, { agent: harness.lead, signal: signal() })
+  const start = label => events.indexOf(`start:${label}`)
+  const end = label => events.indexOf(`end:${label}`)
+  assert.equal(maximumRunning, 2)
+  assert.ok(start('C') > end('A'))
+  assert.ok(start('C') > end('B'))
+  assert.equal(result.summary, 'Completed 3/3 tasks.')
+  assert.deepEqual(result.results.map(item => item.id), ['a', 'b', 'c'])
+  assert.ok(result.results.every(item => item.status === 'completed' && item.structured === true))
+  assert.deepEqual(result.results[2].findings, ['finding C'])
+  assert.deepEqual(result.results[2].changedFiles, ['file-c.js'])
+  const taskC = harness.activations.find(activation => activation.label === 'C')
+  assert.match(taskC.prompt[0].text, /done A/)
+  assert.match(taskC.prompt[0].text, /done B/)
+  assert.ok(harness.activations.every(activation => activation.delivery === 'caller'))
+  assert.ok(harness.activations.every(activation => activation.agentOptions.reasoningEffort === 'high'))
+  assert.ok(harness.activations.every(activation => activation.outputSchema !== undefined))
+  assert.equal(disposed, 3)
+})
+
+test('delegate_tasks marks failures, skips dependent tasks, and continues independent work', async () => {
+  const config = {
+    roles: {
+      primary: { provider: 'p', model: 'text' },
+      worker: { provider: 'p', model: 'text' },
+      vision: { provider: '', model: '' },
+      image: { providerId: '', model: '' },
+    },
+    imageProviders: [],
+  }
+  const started = []
+  const harness = createHarness(config, {
+    startActivation: async (request) => {
+      started.push(request.label)
+      if (request.label === 'A') {
+        return {
+          name: 'worker-a',
+          result: Promise.resolve({ stopReason: 'error', output: [], diagnostic: 'boom' }),
+          dispose: async () => {},
+        }
+      }
+      return {
+        name: 'worker-ok',
+        result: Promise.resolve({
+          stopReason: 'completed',
+          output: [],
+          structured: {
+            summary: 'done',
+            findings: [],
+            changedFiles: [],
+            tests: [],
+            confidence: 'high',
+            blockers: [],
+          },
+        }),
+        dispose: async () => {},
+      }
+    },
+  })
+  const result = await harness.definitions.get('delegate_tasks').execute({
+    tasks: [
+      { id: 'a', description: 'A', prompt: 'Do A' },
+      { id: 'b', description: 'B', prompt: 'Needs A', depends_on: ['a'] },
+      { id: 'c', description: 'C', prompt: 'Do C' },
+    ],
+  }, { agent: harness.lead, signal: signal() })
+  const byId = Object.fromEntries(result.results.map(item => [item.id, item]))
+  assert.equal(byId.a.status, 'failed')
+  assert.equal(byId.a.structured, false)
+  assert.match(byId.a.error, /boom/)
+  assert.equal(byId.b.status, 'skipped')
+  assert.match(byId.b.summary, /prerequisite task "a"/)
+  assert.equal(byId.c.status, 'completed')
+  assert.deepEqual(started.sort(), ['A', 'C'])
+  assert.equal(harness.activations.some(activation => activation.label === 'B'), false)
+  assert.equal(result.summary, 'Completed 1/3 tasks, failed 1, skipped 1.')
+})
+
+test('run_worker_task times out and disposes its activation', async () => {
+  let disposed = 0
+  const ctx = {
+    subagents: {
+      resolveMaxDepth: () => 1,
+      startActivation: async spec => ({
+        name: 'slow-worker',
+        result: new Promise(resolve => {
+          spec.signal.addEventListener('abort', () => resolve({
+            stopReason: 'aborted',
+            output: [],
+            diagnostic: 'aborted',
+          }), { once: true })
+        }),
+        dispose: async () => { disposed += 1 },
+      }),
+    },
+  }
+  const task = { id: 'slow', description: 'Slow', prompt: 'Wait', depends_on: [], timeout_ms: 20 }
+  const result = await __testing.runWorkerTask(
+    ctx,
+    { id: 'lead' },
+    { provider: 'p', model: 'text', reasoningEffort: '' },
+    task,
+    [],
+    signal(),
+  )
+  assert.equal(result.status, 'timed_out')
+  assert.match(result.error, /timed out/)
+  assert.equal(disposed, 1)
+})
+
+test('delegate_tasks cancellation stops running work, starts no further task, and disposes workers', async () => {
+  const controller = new AbortController()
+  let started = 0
+  let disposed = 0
+  let markFirstStarted
+  const firstStarted = new Promise(resolve => { markFirstStarted = resolve })
+  const harness = createHarness({
+    roles: {
+      primary: { provider: 'p', model: 'text' },
+      worker: { provider: 'p', model: 'text' },
+      vision: { provider: '', model: '' },
+      image: { providerId: '', model: '' },
+    },
+    imageProviders: [],
+  }, {
+    startActivation: async (request) => {
+      started += 1
+      if (started === 1) markFirstStarted()
+      return {
+        name: `worker-${started}`,
+        result: new Promise(resolve => {
+          request.signal.addEventListener('abort', () => resolve({
+            stopReason: 'aborted',
+            output: [],
+            diagnostic: 'aborted',
+          }), { once: true })
+        }),
+        dispose: async () => { disposed += 1 },
+      }
+    },
+  })
+  const execution = harness.definitions.get('delegate_tasks').execute({
+    tasks: [
+      { id: 'a', description: 'A', prompt: 'Do A' },
+      { id: 'b', description: 'B', prompt: 'Do B' },
+    ],
+    concurrency: 1,
+  }, { agent: harness.lead, signal: controller.signal })
+  await firstStarted
+  controller.abort(new Error('cancelled by test'))
+  await assert.rejects(execution, /cancelled by test/)
+  assert.equal(started, 1)
+  assert.equal(disposed, 1)
+})
+
+test('run_mission plans with the primary model, delegates a DAG, and synthesizes the results', async () => {
+  let plannerCalls = 0
+  let synthesisCalls = 0
+  const plan = {
+    summary: 'Research then verify',
+    tasks: [
+      { id: 'research', description: 'Research', prompt: 'Inspect the repository for the bug.', depends_on: [] },
+      { id: 'verify', description: 'Verify', prompt: 'Review the research and verify the fix.', depends_on: ['research'] },
+    ],
+  }
+  const missionStream = async function* (options) {
+    if (options.system?.includes('planning stage')) {
+      plannerCalls += 1
+      const text = `\`\`\`json\n${JSON.stringify(plan)}\n\`\`\``
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } else if (options.system?.includes('final synthesis stage')) {
+      synthesisCalls += 1
+      yield { type: 'text-delta', index: 0, text: 'Synthesized final answer.' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Synthesized final answer.' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } else {
+      throw new Error('Unexpected one-shot model call.')
+    }
+  }
+  const harness = createHarness({
+    roles: {
+      primary: { provider: 'p', model: 'text' },
+      worker: { provider: 'p', model: 'text', reasoningEffort: 'high' },
+      vision: { provider: '', model: '' },
+      image: { providerId: '', model: '' },
+    },
+    imageProviders: [],
+  }, {
+    stream: missionStream,
+    startActivation: async (request) => ({
+      name: `worker-${request.label}`,
+      result: Promise.resolve({
+        stopReason: 'completed',
+        output: [],
+        structured: {
+          summary: `done ${request.label}`,
+          findings: [],
+          changedFiles: [],
+          tests: [],
+          confidence: 'high',
+          blockers: [],
+        },
+      }),
+      dispose: async () => {},
+    }),
+  })
+  harness.lead.setModel({
+    provider: VIRTUAL_PROVIDER,
+    model: VIRTUAL_MODEL,
+    reasoningEffort: 'medium',
+  })
+  const tool = harness.definitions.get('run_mission')
+  const result = await tool.execute({ goal: 'Find and fix the bug' }, { agent: harness.lead, signal: signal() })
+  assert.equal(result.status, 'completed')
+  assert.equal(result.answer, 'Synthesized final answer.')
+  assert.equal(result.results.length, 2)
+  assert.ok(result.results.every(item => item.status === 'completed'))
+  assert.equal(plannerCalls, 1)
+  assert.equal(synthesisCalls, 1)
+  const plannerCall = harness.streamCalls.find(call => call.system?.includes('planning stage'))
+  const synthesisCall = harness.streamCalls.find(call => call.system?.includes('final synthesis stage'))
+  assert.equal(plannerCall.provider, 'p')
+  assert.equal(plannerCall.model, 'text')
+  assert.equal(plannerCall.reasoningEffort, 'medium')
+  assert.equal(synthesisCall.reasoningEffort, 'medium')
+  assert.ok(harness.activations.every(activation => activation.agentOptions.reasoningEffort === 'high'))
+  assert.match(
+    harness.activations.find(activation => activation.label === 'Verify').prompt[0].text,
+    /done Research/,
+  )
 })

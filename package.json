@@ -1,7 +1,7 @@
 {
   "name": "dsh-multi-model-roles",
-  "version": "0.7.0",
-  "description": "Adds a selectable Multi-model roles model to the DSH model picker for delegated execution, image analysis, and image generation.",
+  "version": "0.8.0",
+  "description": "Adds a selectable Multi-model roles model to the DSH model picker with thinking-effort controls, task DAG delegation, automatic mission planning and result synthesis, image analysis, and image generation.",
   "keywords": [
     "deepseek",
     "harness",
@@ -9,6 +9,7 @@
     "dsh-plugin",
     "model-roles",
     "multi-model",
+    "agent-orchestration",
     "image-generation"
   ],
   "repository": {

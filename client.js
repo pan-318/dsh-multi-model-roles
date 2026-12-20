@@ -34,6 +34,10 @@ window.__ModuleLoader__.load({
         noWorkerOption: 'No model — the primary model handles the work',
         noVisionOption: 'No model — do not use analyze_image',
         noImageOption: 'No model — do not use generate_image',
+        reasoningLabel: 'Thinking effort',
+        reasoningDefault: 'Model default',
+        reasoningHelp: 'Optional. Leave as Model default to let the chosen model decide.',
+        reasoningUnavailable: 'This model does not declare any thinking-effort options.',
         optionalRolesNote: 'Execution, vision, and image models are optional. Unselected roles provide no extra tools; the primary model works directly. With all three unset, only the primary model is used.',
         catalogFailures: '{count} model provider(s) could not be listed. The remaining choices are shown.',
         imageApisTitle: 'Image APIs',
@@ -86,6 +90,7 @@ window.__ModuleLoader__.load({
         errLabelTooLong: 'The display name is too long.',
         errModelTooLong: 'The model name is too long.',
         errUnsupportedType: 'The selected image API type is not supported.',
+        errUnsupportedReasoning: 'The selected thinking effort is not supported by this model. Choose another effort.',
         errInvalidAuthHeader: 'The auth header name is invalid. Use a header name such as Authorization or X-API-Key.',
         errInvalidAuthPrefix: 'The key prefix must be at most 40 characters and contain no line breaks.',
         errInvalidKey: 'The API key contains invalid characters.',
@@ -131,6 +136,10 @@ window.__ModuleLoader__.load({
         noWorkerOption: '不选择模型（由主力模型直接处理）',
         noVisionOption: '不选择模型（不启用识图工具）',
         noImageOption: '不选择模型（不启用生图）',
+        reasoningLabel: '思考强度',
+        reasoningDefault: '使用模型默认',
+        reasoningHelp: '可选。保持「使用模型默认」时由所选模型自行决定。',
+        reasoningUnavailable: '该模型未声明思考强度选项。',
         optionalRolesNote: '执行、识图、生图模型都是可选项。不选择时不提供对应工具，由主力模型直接工作；三个都不选时只使用主力模型。',
         catalogFailures: '有 {count} 个模型供应商未能列出，当前显示其余可用选项。',
         imageApisTitle: '生图 API',
@@ -183,6 +192,7 @@ window.__ModuleLoader__.load({
         errLabelTooLong: '显示名称过长。',
         errModelTooLong: '模型名过长。',
         errUnsupportedType: '所选生图接口类型不受支持。',
+        errUnsupportedReasoning: '所选思考强度不被该模型支持，请重新选择。',
         errInvalidAuthHeader: '认证请求头名称无效，请填写 Authorization、X-API-Key 等请求头名称。',
         errInvalidAuthPrefix: 'Key 前缀最多 40 个字符，且不能包含换行。',
         errInvalidKey: 'API Key 包含无效字符。',
@@ -213,6 +223,7 @@ window.__ModuleLoader__.load({
       label_too_long: 'errLabelTooLong',
       model_too_long: 'errModelTooLong',
       unsupported_image_type: 'errUnsupportedType',
+      unsupported_reasoning_effort: 'errUnsupportedReasoning',
       invalid_auth_header: 'errInvalidAuthHeader',
       invalid_auth_prefix: 'errInvalidAuthPrefix',
       invalid_api_key: 'errInvalidKey',
@@ -350,6 +361,9 @@ window.__ModuleLoader__.load({
         margin: 8px 0 0;
         color: var(--dsw-alias-label-secondary);
         font-size: 12px;
+      }
+      .dsh-mr-subfield {
+        margin-top: 12px;
       }
       .dsh-mr-warn {
         margin: 8px 0 0;
@@ -624,7 +638,19 @@ window.__ModuleLoader__.load({
       }, [])
 
       function chooseModel(role, value) {
-        setRoles(previous => ({ ...previous, [role]: parseRoute(value) }))
+        const route = parseRoute(value)
+        setRoles(previous => ({
+          ...previous,
+          [role]: role === 'worker' || role === 'vision' ? { ...route, reasoningEffort: '' } : route,
+        }))
+        setNotice(null)
+      }
+
+      function chooseReasoningEffort(role, value) {
+        setRoles(previous => ({
+          ...previous,
+          [role]: { ...previous[role], reasoningEffort: value },
+        }))
         setNotice(null)
       }
 
@@ -775,6 +801,37 @@ window.__ModuleLoader__.load({
         const inCatalog = groups.some(group =>
           group.id === route.provider && group.models.some(model => model.id === route.model))
         const stale = value !== '' && !inCatalog
+        const selectedModel = value === '' || stale
+          ? undefined
+          : groups.find(group => group.id === route.provider)?.models.find(model => model.id === route.model)
+        const effortValue = route.reasoningEffort ?? ''
+        const efforts = selectedModel?.reasoning?.efforts ?? []
+        const effortStale = effortValue !== '' && !efforts.some(effort => effort.id === effortValue)
+        let effortControl = null
+        if (role === 'worker' || role === 'vision') {
+          if (value !== '' && !stale) {
+            if (efforts.length > 0 || effortStale) {
+              effortControl = h('div', { className: 'dsh-mr-subfield' },
+                h('label', { className: 'dsh-mr-label', htmlFor: `${id}-effort` }, t('reasoningLabel')),
+                h('select', {
+                  id: `${id}-effort`,
+                  className: 'dsh-mr-select',
+                  value: effortValue,
+                  disabled: busy !== '',
+                  onChange: event => chooseReasoningEffort(role, event.target.value),
+                },
+                h('option', { value: '' }, t('reasoningDefault')),
+                effortStale ? h('option', { value: effortValue }, t('unavailableOption')) : null,
+                ...efforts.map(effort => h('option', {
+                  key: effort.id,
+                  value: effort.id,
+                }, dotLabel(effort.name, effort.id)))),
+                h('p', { className: 'dsh-mr-help' }, t('reasoningHelp')))
+            } else {
+              effortControl = h('p', { className: 'dsh-mr-help' }, t('reasoningUnavailable'))
+            }
+          }
+        }
         return h('div', { className: 'dsh-mr-card' },
           h('label', { className: 'dsh-mr-label', htmlFor: id }, label),
           h('select', {
@@ -791,7 +848,8 @@ window.__ModuleLoader__.load({
               key: `${group.id}\u0000${model.id}`,
               value: JSON.stringify([group.id, model.id]),
             }, dotLabel(model.name, model.id)))))),
-          h('p', { className: 'dsh-mr-help' }, help))
+          h('p', { className: 'dsh-mr-help' }, help),
+          effortControl)
       }
 
       function renderImageSelect() {

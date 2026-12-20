@@ -26,6 +26,16 @@ const RESERVED_AUTH_HEADERS = new Set([
 const IMAGE_TIMEOUT_MS = 120_000
 const ANALYSIS_CACHE_LIMIT = 24
 const ROLE_NAMES = ['primary', 'worker', 'vision']
+const EFFORT_ROLES = new Set(['worker', 'vision'])
+const TASK_DEFAULT_TIMEOUT_MS = 180_000
+const TASK_MIN_TIMEOUT_MS = 5_000
+const TASK_MAX_TIMEOUT_MS = 300_000
+const TASK_MAX_COUNT = 6
+const TASK_DEFAULT_CONCURRENCY = 2
+const TASK_MAX_CONCURRENCY = 3
+const MISSION_DEFAULT_MAX_TASKS = 4
+const MISSION_MAX_GOAL_LENGTH = 8_000
+const MISSION_TOOL_TIMEOUT_MS = 1_200_000
 export const VIRTUAL_PROVIDER = 'model-roles'
 export const VIRTUAL_MODEL = 'multi'
 const VIRTUAL_PROVIDER_NAME = '分工模式'
@@ -46,6 +56,13 @@ function cleanText(value) {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+function abortReason(signal) {
+  if (signal?.reason instanceof Error) return signal.reason
+  const error = new Error('The operation was aborted.')
+  error.name = 'AbortError'
+  return error
+}
+
 function blankRoute() {
   return { provider: '', model: '' }
 }
@@ -55,7 +72,11 @@ export function normalizeRoles(input) {
   const roles = {}
   for (const role of ROLE_NAMES) {
     const candidate = source[role] && typeof source[role] === 'object' ? source[role] : {}
-    roles[role] = { provider: cleanText(candidate.provider), model: cleanText(candidate.model) }
+    roles[role] = {
+      provider: cleanText(candidate.provider),
+      model: cleanText(candidate.model),
+      ...(EFFORT_ROLES.has(role) ? { reasoningEffort: cleanText(candidate.reasoningEffort) } : {}),
+    }
   }
   const image = source.image && typeof source.image === 'object' ? source.image : {}
   roles.image = { providerId: cleanText(image.providerId), model: cleanText(image.model) }
@@ -272,13 +293,24 @@ async function readCatalog(ctx) {
     .map(async group => {
       const models = await Promise.all((group.models ?? []).map(async model => {
         let supportsImage = false
+        let reasoning
         try {
           const info = await ctx.llm.resolveModelInfo(group.id, model.id)
           supportsImage = Array.isArray(info.inputModalities) && info.inputModalities.includes('image')
+          if (info.reasoning !== undefined) {
+            reasoning = {
+              efforts: info.reasoning.efforts.map(effort => ({
+                id: effort.id,
+                name: effort.name,
+                ...(effort.description === undefined ? {} : { description: effort.description }),
+              })),
+              ...(info.reasoning.defaultEffort === undefined ? {} : { defaultEffort: info.reasoning.defaultEffort }),
+            }
+          }
         } catch {
           supportsImage = false
         }
-        return { id: model.id, name: model.name, supportsImage }
+        return { id: model.id, name: model.name, supportsImage, ...(reasoning === undefined ? {} : { reasoning }) }
       }))
       return { id: group.id, name: group.name, models }
     }))
@@ -310,6 +342,16 @@ async function validateRoles(ctx, input, providers) {
     const found = findCatalogModel(catalog, route)
     if (found === undefined) {
       throw httpError(400, `The selected ${roleName} model "${modelRouteLabel(route)}" is not in the current DSH model catalog.`, 'model_not_in_catalog')
+    }
+    if (EFFORT_ROLES.has(roleName) && route.reasoningEffort !== '') {
+      const efforts = found.reasoning?.efforts ?? []
+      if (!efforts.some(effort => effort.id === route.reasoningEffort)) {
+        throw httpError(
+          400,
+          `The selected ${roleName} model "${modelRouteLabel(route)}" does not support reasoning effort "${route.reasoningEffort}".`,
+          'unsupported_reasoning_effort',
+        )
+      }
     }
   }
   const image = roles.image
@@ -563,7 +605,11 @@ function delegateTaskTool(ctx, config) {
         label: description.slice(0, 160),
         prompt: [{ type: 'text', text: prompt }],
         parent,
-        agentOptions: { provider: worker.provider, model: worker.model },
+        agentOptions: {
+          provider: worker.provider,
+          model: worker.model,
+          ...(worker.reasoningEffort === '' ? {} : { reasoningEffort: worker.reasoningEffort }),
+        },
         maxDepth,
         signal: exec.signal,
         delivery: 'parent',
@@ -573,13 +619,44 @@ function delegateTaskTool(ctx, config) {
   }
 }
 
-async function readAnalysisText(ctx, route, question, image, signal) {
-  const deltas = []
+async function collectStreamText(ctx, options, signal) {
+  const deltas = new Map()
   const finalText = new Map()
   let failure
-  for await (const chunk of ctx.llm.stream({
+  for await (const chunk of ctx.llm.stream(options)) {
+    if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+      const index = chunk.index ?? 0
+      deltas.set(index, `${deltas.get(index) ?? ''}${chunk.text}`)
+    } else if (chunk?.type === 'block-end' && chunk.block?.type === 'text') {
+      finalText.set(chunk.index ?? 0, chunk.block.text)
+    } else if (chunk?.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
+      failure = chunk.reason.failure
+    }
+  }
+  if (failure !== undefined) {
+    if (signal?.aborted) throw abortReason(signal)
+    throw new Error(failure.message || 'The model reported a failure.')
+  }
+  const completed = [...finalText.entries()]
+    .sort((left, right) => left[0] - right[0])
+    .map(([, text]) => text)
+    .join('\n')
+    .trim()
+  if (completed !== '') return completed
+  return [...deltas.entries()]
+    .sort((left, right) => left[0] - right[0])
+    .map(([, text]) => text)
+    .join('\n')
+    .trim()
+}
+
+async function readAnalysisText(ctx, route, question, image, signal) {
+  return collectStreamText(ctx, {
     provider: route.provider,
     model: route.model,
+    ...(route.reasoningEffort === undefined || route.reasoningEffort === ''
+      ? {}
+      : { reasoningEffort: route.reasoningEffort }),
     system:
       'You are the dedicated vision worker for another agent. Inspect the supplied image and answer the question. '
       + 'Return a concise, factual textual answer only. Do not claim to have edited files or used tools.',
@@ -591,30 +668,7 @@ async function readAnalysisText(ctx, route, question, image, signal) {
       ],
     }],
     signal,
-  })) {
-    if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
-      deltas.push({ index: chunk.index, text: chunk.text })
-    } else if (chunk?.type === 'block-end' && chunk.block?.type === 'text') {
-      finalText.set(chunk.index, chunk.block.text)
-    } else if (chunk?.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
-      failure = chunk.reason.failure
-    }
-  }
-  if (failure !== undefined) {
-    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('The vision request was aborted.')
-    throw new Error(failure.message || 'The vision model reported a failure.')
-  }
-  const completed = [...finalText.entries()]
-    .sort((left, right) => left[0] - right[0])
-    .map(([, text]) => text)
-    .join('\n')
-    .trim()
-  if (completed !== '') return completed
-  const indices = [...new Set(deltas.map(item => item.index))].sort((left, right) => left - right)
-  return indices
-    .map(index => deltas.filter(item => item.index === index).map(item => item.text).join(''))
-    .join('\n')
-    .trim()
+  }, signal)
 }
 
 function cacheRead(cache, key) {
@@ -851,6 +905,648 @@ function generateImageTool(ctx, config) {
   }
 }
 
+const WORKER_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['summary', 'findings', 'changedFiles', 'tests', 'confidence', 'blockers'],
+  properties: {
+    summary: { type: 'string' },
+    findings: { type: 'array', items: { type: 'string' } },
+    changedFiles: { type: 'array', items: { type: 'string' } },
+    tests: { type: 'array', items: { type: 'string' } },
+    confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+    blockers: { type: 'array', items: { type: 'string' } },
+  },
+}
+
+const BATCH_TASK_RESULT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'id', 'description', 'status', 'summary', 'findings', 'changedFiles',
+    'tests', 'confidence', 'blockers', 'structured',
+  ],
+  properties: {
+    id: { type: 'string' },
+    description: { type: 'string' },
+    status: { type: 'string', enum: ['completed', 'failed', 'skipped', 'timed_out'] },
+    summary: { type: 'string' },
+    findings: { type: 'array', items: { type: 'string' } },
+    changedFiles: { type: 'array', items: { type: 'string' } },
+    tests: { type: 'array', items: { type: 'string' } },
+    confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+    blockers: { type: 'array', items: { type: 'string' } },
+    structured: { type: 'boolean' },
+    error: { type: 'string' },
+  },
+}
+
+const BATCH_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['summary', 'results'],
+  properties: {
+    summary: { type: 'string' },
+    results: { type: 'array', items: BATCH_TASK_RESULT_SCHEMA },
+  },
+}
+
+const MISSION_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['status', 'answer', 'results'],
+  properties: {
+    status: { type: 'string', enum: ['completed', 'partial', 'failed'] },
+    answer: { type: 'string' },
+    results: { type: 'array', items: BATCH_TASK_RESULT_SCHEMA },
+  },
+}
+
+function readIntegerArgument(value, name, fallback, minimum, maximum) {
+  if (value === undefined || value === null) return fallback
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`${name} must be an integer between ${minimum} and ${maximum}.`)
+  }
+  return value
+}
+
+function readTaskTimeout(raw) {
+  const value = raw?.timeout_ms ?? raw?.timeoutMs
+  if (value === undefined || value === null) return TASK_DEFAULT_TIMEOUT_MS
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error('Task timeout_ms must be a positive number.')
+  }
+  return Math.min(TASK_MAX_TIMEOUT_MS, Math.max(TASK_MIN_TIMEOUT_MS, Math.trunc(value)))
+}
+
+function taskStringList(value) {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value
+    .filter(item => typeof item === 'string' && item.trim() !== '')
+    .map(item => item.trim()))]
+}
+
+function normalizeTaskSpec(raw, index) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Task ${index + 1} must be an object.`)
+  }
+  const id = cleanText(raw.id)
+  if (id === '' || id.length > 80) throw new Error(`Task ${index + 1} needs an id of at most 80 characters.`)
+  const description = (cleanText(raw.description) || id).slice(0, 200)
+  const prompt = cleanText(raw.prompt)
+  if (prompt === '') throw new Error(`Task "${id}" needs a non-empty prompt.`)
+  if (prompt.length > 20_000) throw new Error(`Task "${id}" prompt is longer than 20,000 characters.`)
+  return {
+    id,
+    description,
+    prompt,
+    depends_on: taskStringList(raw.depends_on ?? raw.dependsOn),
+    timeout_ms: readTaskTimeout(raw),
+  }
+}
+
+function validateTaskGraph(rawTasks, maxTasks = TASK_MAX_COUNT) {
+  if (!Array.isArray(rawTasks) || rawTasks.length === 0) throw new Error('At least one task is required.')
+  if (rawTasks.length > maxTasks) throw new Error(`At most ${maxTasks} tasks can be planned for one delegation.`)
+  const tasks = rawTasks.map(normalizeTaskSpec)
+  const byId = new Map()
+  for (const task of tasks) {
+    if (byId.has(task.id)) throw new Error(`Duplicate task id "${task.id}".`)
+    byId.set(task.id, task)
+  }
+  for (const task of tasks) {
+    for (const dependency of task.depends_on) {
+      if (dependency === task.id) throw new Error(`Task "${task.id}" cannot depend on itself.`)
+      if (!byId.has(dependency)) throw new Error(`Task "${task.id}" depends on unknown task "${dependency}".`)
+    }
+  }
+  const status = new Map()
+  const visit = (id, path) => {
+    const current = status.get(id)
+    if (current === 'done') return
+    if (current === 'visiting') throw new Error(`Task dependencies contain a cycle: ${[...path, id].join(' -> ')}.`)
+    status.set(id, 'visiting')
+    for (const dependency of byId.get(id).depends_on) visit(dependency, [...path, id])
+    status.set(id, 'done')
+  }
+  for (const task of tasks) visit(task.id, [])
+  return tasks
+}
+
+function taskConcurrency(ctx, parent, requested) {
+  const preferred = requested ?? TASK_DEFAULT_CONCURRENCY
+  let available = TASK_MAX_CONCURRENCY
+  try {
+    const capacity = ctx.subagents.capacityOf(parent)
+    available = Math.max(1, (capacity.limit ?? TASK_MAX_CONCURRENCY) - (capacity.running ?? 0))
+  } catch {
+    // Use the configured cap when capacity observation is unavailable.
+  }
+  return Math.max(1, Math.min(TASK_MAX_CONCURRENCY, preferred, available))
+}
+
+function delegationMaxDepth(ctx) {
+  const configured = ctx.subagents.resolveMaxDepth()
+  return configured === undefined ? 1 : Math.min(configured, 1)
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortReason(signal))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      reject(abortReason(signal))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function startActivationWithCapacity(ctx, spec) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await ctx.subagents.startActivation(spec)
+    } catch (error) {
+      const code = error?.code ?? error?.cause?.code
+      if (code === 'ACTIVATION_LIMIT_REACHED' && attempt < 20 && !spec.signal.aborted) {
+        await sleep(250, spec.signal)
+        continue
+      }
+      throw error
+    }
+  }
+}
+
+function textFromContentBlocks(blocks) {
+  if (!Array.isArray(blocks)) return ''
+  return blocks
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+    .trim()
+}
+
+function parseJsonObject(text) {
+  const raw = cleanText(text)
+  if (raw === '') throw new Error('Expected a JSON object, but the response was empty.')
+  const candidates = [raw]
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  if (fenced?.[1] !== undefined) candidates.push(fenced[1].trim())
+  const first = raw.indexOf('{')
+  const last = raw.lastIndexOf('}')
+  if (first >= 0 && last > first) candidates.push(raw.slice(first, last + 1))
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate)
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  throw new Error('Expected a JSON object in the model response.')
+}
+
+function boundedStringList(value, maxItems = 20, maxLength = 1_000) {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter(item => typeof item === 'string' && item.trim() !== '')
+    .map(item => item.trim().slice(0, maxLength))
+    .slice(0, maxItems)
+}
+
+function normalizedWorkerPayload(payload, fallbackText) {
+  const object = payload !== null && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}
+  const summary = cleanText(object.summary) || cleanText(fallbackText).slice(0, 2_000) || '(worker returned no text)'
+  return {
+    summary: summary.slice(0, 4_000),
+    findings: boundedStringList(object.findings),
+    changedFiles: boundedStringList(object.changedFiles, 50, 500),
+    tests: boundedStringList(object.tests),
+    confidence: ['high', 'medium', 'low'].includes(object.confidence) ? object.confidence : 'low',
+    blockers: boundedStringList(object.blockers),
+  }
+}
+
+function taskResultObject(task, fields) {
+  return {
+    id: task.id,
+    description: task.description,
+    status: fields.status,
+    summary: fields.summary,
+    findings: fields.findings ?? [],
+    changedFiles: fields.changedFiles ?? [],
+    tests: fields.tests ?? [],
+    confidence: fields.confidence ?? 'low',
+    blockers: fields.blockers ?? [],
+    structured: fields.structured === true,
+    ...(fields.error === undefined ? {} : { error: fields.error }),
+  }
+}
+
+function failedTaskResult(task, status, message) {
+  const summary = message.slice(0, 4_000)
+  return taskResultObject(task, {
+    status,
+    summary,
+    blockers: [summary],
+    confidence: 'low',
+    structured: false,
+    error: summary,
+  })
+}
+
+function skippedTaskResult(task, failedDependency) {
+  const message = `Skipped because prerequisite task "${failedDependency}" did not complete successfully.`
+  return taskResultObject(task, {
+    status: 'skipped',
+    summary: message,
+    blockers: [message],
+    confidence: 'low',
+    structured: false,
+  })
+}
+
+function completedTaskResult(task, result) {
+  const fallbackText = textFromContentBlocks(result.output)
+  let payload = result.structured
+  let structured = payload !== undefined
+  if (!structured) {
+    try {
+      payload = parseJsonObject(fallbackText)
+      structured = true
+    } catch {
+      payload = undefined
+    }
+  }
+  return taskResultObject(task, {
+    status: 'completed',
+    ...normalizedWorkerPayload(payload, fallbackText),
+    structured,
+  })
+}
+
+function buildWorkerPrompt(task, dependencies) {
+  const dependencyBlock = dependencies.length === 0
+    ? ''
+    : `## Results from prerequisite tasks\n${dependencies.map(result => `### ${result.id} (${result.description})\n${JSON.stringify({ summary: result.summary, findings: result.findings, changedFiles: result.changedFiles, tests: result.tests, confidence: result.confidence, blockers: result.blockers }, null, 2)}`).join('\n\n')}`
+  return [
+    'You are a fresh worker subagent for another agent in the current workspace. Complete this task using your available tools. You do not see the parent conversation.',
+    `# Task: ${task.description} (id: ${task.id})`,
+    task.prompt,
+    dependencyBlock,
+    '## Working rules\n- Work only on this task. Do not delegate further.\n- Respect existing project conventions and verify your work when possible.\n- Return a single JSON object matching the required output schema: summary, findings, changedFiles, tests, confidence, blockers. Use empty arrays when a field does not apply and do not wrap the JSON in prose.',
+  ].filter(Boolean).join('\n\n')
+}
+
+async function runWorkerTask(ctx, parent, worker, task, dependencies, signal) {
+  if (signal.aborted) throw abortReason(signal)
+  const controller = new AbortController()
+  let timedOut = false
+  const onAbort = () => controller.abort(abortReason(signal))
+  signal.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => {
+    timedOut = true
+    const error = new Error(`Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
+    error.name = 'TimeoutError'
+    controller.abort(error)
+  }, task.timeout_ms)
+  let activation
+  try {
+    activation = await startActivationWithCapacity(ctx, {
+      provider: 'spawn',
+      label: task.description.slice(0, 160),
+      prompt: [{ type: 'text', text: buildWorkerPrompt(task, dependencies) }],
+      parent,
+      agentOptions: {
+        provider: worker.provider,
+        model: worker.model,
+        ...(worker.reasoningEffort === '' ? {} : { reasoningEffort: worker.reasoningEffort }),
+      },
+      outputSchema: WORKER_OUTPUT_SCHEMA,
+      maxDepth: delegationMaxDepth(ctx),
+      signal: controller.signal,
+      delivery: 'caller',
+    })
+    let result
+    try {
+      result = await activation.result
+    } catch (error) {
+      if (signal.aborted) throw abortReason(signal)
+      if (timedOut) return failedTaskResult(task, 'timed_out', `Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
+      return failedTaskResult(task, 'failed', errorMessage(error))
+    }
+    if (signal.aborted) throw abortReason(signal)
+    if (timedOut) return failedTaskResult(task, 'timed_out', `Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
+    if (result.stopReason !== 'completed') {
+      return failedTaskResult(task, 'failed', result.diagnostic || `Worker stopped with reason "${result.stopReason}".`)
+    }
+    return completedTaskResult(task, result)
+  } catch (error) {
+    if (signal.aborted) throw abortReason(signal)
+    if (timedOut) return failedTaskResult(task, 'timed_out', `Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
+    return failedTaskResult(task, 'failed', errorMessage(error))
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', onAbort)
+    if (activation !== undefined) {
+      try {
+        await activation.dispose()
+      } catch {
+        // Cleanup is best-effort after the result has settled.
+      }
+    }
+  }
+}
+
+async function runTaskGraph(tasks, runTask, { signal, concurrency }) {
+  if (signal.aborted) throw abortReason(signal)
+  const results = new Map()
+  const running = new Map()
+  const graph = new AbortController()
+  let fatal
+  let rejectAbort
+  const abortPromise = new Promise((_, reject) => { rejectAbort = reject })
+  void abortPromise.catch(() => {})
+  const onAbort = () => {
+    const reason = abortReason(signal)
+    graph.abort(reason)
+    rejectAbort(reason)
+  }
+  if (signal.aborted) onAbort()
+  else signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    while (results.size < tasks.length) {
+      if (graph.signal.aborted) throw abortReason(graph.signal)
+      if (fatal !== undefined) throw fatal
+      let launched = 0
+      for (const task of tasks) {
+        if (results.has(task.id) || running.has(task.id)) continue
+        if (!task.depends_on.every(dependency => results.has(dependency))) continue
+        const failedDependency = task.depends_on.find(dependency => results.get(dependency).status !== 'completed')
+        if (failedDependency !== undefined) {
+          results.set(task.id, skippedTaskResult(task, failedDependency))
+          launched += 1
+          continue
+        }
+        if (running.size >= concurrency) continue
+        const dependencies = task.depends_on.map(dependency => results.get(dependency))
+        const promise = Promise.resolve()
+          .then(() => runTask(task, dependencies, graph.signal))
+          .then(
+            result => { results.set(task.id, result) },
+            error => { if (fatal === undefined) fatal = error },
+          )
+          .finally(() => { running.delete(task.id) })
+        running.set(task.id, promise)
+        launched += 1
+      }
+      if (running.size === 0) {
+        if (results.size === tasks.length) break
+        if (launched === 0) throw new Error('No runnable tasks remain; check task dependencies for cycles.')
+      }
+      await Promise.race([...running.values(), abortPromise])
+      if (fatal !== undefined) throw fatal
+    }
+    return results
+  } catch (error) {
+    graph.abort(error instanceof Error ? error : new Error(String(error)))
+    await Promise.allSettled([...running.values()])
+    throw error
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
+function summarizeTaskResults(results) {
+  const counts = { completed: 0, failed: 0, skipped: 0, timed_out: 0 }
+  for (const result of results) counts[result.status] += 1
+  return `Completed ${counts.completed}/${results.length} tasks`
+    + (counts.failed ? `, failed ${counts.failed}` : '')
+    + (counts.timed_out ? `, timed out ${counts.timed_out}` : '')
+    + (counts.skipped ? `, skipped ${counts.skipped}` : '')
+    + '.'
+}
+
+function boundedJsonText(value, limit = 24_000) {
+  const text = JSON.stringify(value, null, 2)
+  return text.length > limit ? `${text.slice(0, limit)}\n... [truncated]` : text
+}
+
+function renderBatchValue(value) {
+  return [{ type: 'text', text: boundedJsonText(value) }]
+}
+
+function delegateTasksTool(ctx, config) {
+  return {
+    name: 'delegate_tasks',
+    timeoutMs: MISSION_TOOL_TIMEOUT_MS,
+    description:
+      'Start a batch of fresh worker subagents on the configured execution model, wait for them, and return their structured results together. '
+      + 'Tasks may list IDs in depends_on; the plugin respects the dependency graph, runs independent tasks concurrently, passes prerequisite results into dependent task prompts, and skips tasks whose prerequisite failed. '
+      + 'Each worker has its own context and normal workspace tools, not this conversation or the vision/image role tools. '
+      + 'Use this when you already know the small set of tasks to delegate; use delegate_task for one asynchronous worker or run_mission for automatic planning.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['tasks'],
+      properties: {
+        tasks: {
+          type: 'array',
+          description: 'One to six tasks. IDs must be unique; depends_on references other task IDs.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['id', 'description', 'prompt'],
+            properties: {
+              id: { type: 'string', description: 'Short unique task id used by depends_on and in results.' },
+              description: { type: 'string', description: 'Short label for the task.' },
+              prompt: { type: 'string', description: 'Self-contained task brief with goal, context, relevant paths, constraints, and verification.' },
+              depends_on: { type: 'array', items: { type: 'string' }, description: 'Task ids that must complete successfully before this task starts.' },
+              timeout_ms: { type: 'integer', description: `Per-task timeout in ms; defaults to ${TASK_DEFAULT_TIMEOUT_MS}. Clamped to ${TASK_MIN_TIMEOUT_MS}-${TASK_MAX_TIMEOUT_MS}.` },
+            },
+          },
+        },
+        concurrency: { type: 'integer', description: 'Optional number of independent tasks to run at once (1-3, default 2).' },
+      },
+    },
+    output: {
+      schema: BATCH_OUTPUT_SCHEMA,
+      render: (_args, value) => renderBatchValue(value),
+    },
+    async execute(raw, exec) {
+      const args = requireArgumentObject(raw)
+      const parent = exec.agent
+      if (parent === undefined) throw new Error('delegate_tasks requires a calling agent.')
+      const worker = normalizeConfig(config).roles.worker
+      await verifyLlmRoute(ctx, worker, 'execution', exec.signal)
+      const tasks = validateTaskGraph(args.tasks)
+      const concurrency = taskConcurrency(
+        ctx,
+        parent,
+        readIntegerArgument(args.concurrency, 'concurrency', TASK_DEFAULT_CONCURRENCY, 1, TASK_MAX_CONCURRENCY),
+      )
+      const resultsMap = await runTaskGraph(
+        tasks,
+        (task, dependencies, signal) => runWorkerTask(ctx, parent, worker, task, dependencies, signal),
+        { signal: exec.signal, concurrency },
+      )
+      const results = tasks.map(task => resultsMap.get(task.id))
+      return { summary: summarizeTaskResults(results), results }
+    },
+  }
+}
+
+function missionPlannerSystem(maxTasks) {
+  return `You are the planning stage of the "多模型分工" (Multi-model roles) feature in DeepSeek Harness.
+Break the user's goal into the smallest useful set of tasks for fresh worker subagents. Each worker has normal workspace tools (read/write files, search, run commands and tests) but does not see the user conversation.
+Return ONLY one JSON object with this exact shape:
+{"summary":"short plan summary","tasks":[{"id":"short-unique-id","description":"short label","prompt":"self-contained task brief","depends_on":["optional task id"],"timeout_ms":180000}]}
+Rules:
+- Plan 1 to ${maxTasks} tasks. Keep the plan small and concrete.
+- Set depends_on only for real data dependencies: a task that needs another task's findings must list that task id.
+- Independent read-only investigations should not depend on each other.
+- Avoid two parallel tasks editing the same files. Prefer one writer task when correctness requires serial changes.
+- Every task prompt must include goal, context, relevant paths or discovery instructions, constraints, and what to verify before reporting back.
+- Use timeout_ms only when helpful; it is optional. Workers respond with the structured output schema automatically.
+- Do not include markdown fences or any text outside the JSON object.`
+}
+
+async function createMissionPlan(ctx, route, reasoningEffort, goal, maxTasks, signal) {
+  const system = missionPlannerSystem(maxTasks)
+  const baseRequest = `Goal:\n${goal}\n\nCreate the task plan now. Return only the JSON object.`
+  let prompt = baseRequest
+  let lastError
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const text = await collectStreamText(ctx, {
+      provider: route.provider,
+      model: route.model,
+      ...(reasoningEffort === undefined || reasoningEffort === '' ? {} : { reasoningEffort }),
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      signal,
+    }, signal)
+    try {
+      const payload = parseJsonObject(text)
+      return validateTaskGraph(payload.tasks, maxTasks)
+    } catch (error) {
+      lastError = error
+      prompt = `${baseRequest}\n\nYour previous response was invalid: ${errorMessage(error)}. Return a corrected JSON object only.`
+    }
+  }
+  throw new Error(`Planner did not return a valid task plan: ${errorMessage(lastError)}`)
+}
+
+function selectedPrimaryReasoningEffort(agent) {
+  const selection = currentModelSelection(agent)
+  if (!isVirtualModelSelection(selection)) return undefined
+  return typeof selection.reasoningEffort === 'string' && selection.reasoningEffort !== ''
+    ? selection.reasoningEffort
+    : undefined
+}
+
+function fallbackMissionAnswer(goal, results) {
+  const lines = [`Task plan for "${goal.slice(0, 200)}" finished with these results:`]
+  for (const result of results) {
+    lines.push(`- ${result.id} (${result.status}): ${result.summary}`)
+    if (result.blockers.length > 0) lines.push(`  Blockers: ${result.blockers.join('; ')}`)
+  }
+  return lines.join('\n').slice(0, 12_000)
+}
+
+async function synthesizeMission(ctx, route, reasoningEffort, goal, results, signal) {
+  const system = 'You are the final synthesis stage of the "多模型分工" (Multi-model roles) feature in DeepSeek Harness. '
+    + 'Use only the task results provided. Do not invent files, tests, or findings. '
+    + 'Answer the original goal clearly in the user’s language, keeping the response concise. '
+    + 'Mention changed files, tests, confidence, blockers, and failed or skipped tasks when they matter.'
+  const resultsJson = boundedJsonText(results, 30_000)
+  const goalText = goal.slice(0, MISSION_MAX_GOAL_LENGTH)
+  return collectStreamText(ctx, {
+    provider: route.provider,
+    model: route.model,
+    ...(reasoningEffort === undefined || reasoningEffort === '' ? {} : { reasoningEffort }),
+    system,
+    messages: [{ role: 'user', content: [{ type: 'text', text: `Original goal:\n${goalText}\n\nTask results:\n${resultsJson}\n\nSynthesize the final answer now.` }] }],
+    signal,
+  }, signal)
+}
+
+function runMissionTool(ctx, config) {
+  return {
+    name: 'run_mission',
+    timeoutMs: MISSION_TOOL_TIMEOUT_MS,
+    description:
+      'Automatically decompose a goal with the configured primary model, run the resulting task DAG with the configured execution model and thinking effort, and synthesize the results with the primary model. '
+      + 'Workers have normal workspace tools but not the vision or image role tools; use analyze_image or generate_image directly for those. '
+      + 'This waits for planning, all workers, and synthesis before returning the final answer plus per-task results. Prefer delegate_tasks when you want to make the plan yourself.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['goal'],
+      properties: {
+        goal: { type: 'string', description: 'The user goal to plan, delegate, and summarize.' },
+        max_tasks: { type: 'integer', description: 'Maximum number of tasks the planner may create (1-6, default 4).' },
+        concurrency: { type: 'integer', description: 'Optional number of independent tasks to run at once (1-3, default 2).' },
+      },
+    },
+    output: {
+      schema: MISSION_OUTPUT_SCHEMA,
+      render: (_args, value) => {
+        const tail = boundedJsonText(value.results, 24_000)
+        return [{
+          type: 'text',
+          text: `${String(value.answer ?? '')}\n\n---\nTask results:\n${tail}`.slice(0, 36_000),
+        }]
+      },
+    },
+    async execute(raw, exec) {
+      const args = requireArgumentObject(raw)
+      const parent = exec.agent
+      if (parent === undefined) throw new Error('run_mission requires a calling agent.')
+      const goal = cleanText(args.goal)
+      if (goal === '') throw new Error('run_mission requires a non-empty goal.')
+      if (goal.length > MISSION_MAX_GOAL_LENGTH) throw new Error(`run_mission goal is limited to ${MISSION_MAX_GOAL_LENGTH} characters.`)
+      const normalized = normalizeConfig(config)
+      const primary = normalized.roles.primary
+      const worker = normalized.roles.worker
+      await verifyLlmRoute(ctx, primary, 'primary', exec.signal)
+      await verifyLlmRoute(ctx, worker, 'execution', exec.signal)
+      const maxTasks = readIntegerArgument(args.max_tasks, 'max_tasks', MISSION_DEFAULT_MAX_TASKS, 1, TASK_MAX_COUNT)
+      const concurrency = taskConcurrency(
+        ctx,
+        parent,
+        readIntegerArgument(args.concurrency, 'concurrency', TASK_DEFAULT_CONCURRENCY, 1, TASK_MAX_CONCURRENCY),
+      )
+      const primaryEffort = selectedPrimaryReasoningEffort(parent)
+      const tasks = await createMissionPlan(ctx, primary, primaryEffort, goal, maxTasks, exec.signal)
+      const resultsMap = await runTaskGraph(
+        tasks,
+        (task, dependencies, signal) => runWorkerTask(ctx, parent, worker, task, dependencies, signal),
+        { signal: exec.signal, concurrency },
+      )
+      const results = tasks.map(task => resultsMap.get(task.id))
+      const status = results.every(result => result.status === 'completed' && result.blockers.length === 0 && result.confidence !== 'low')
+        ? 'completed'
+        : results.some(result => result.status === 'completed') ? 'partial' : 'failed'
+      let answer
+      try {
+        answer = await synthesizeMission(ctx, primary, primaryEffort, goal, results, exec.signal)
+      } catch (error) {
+        if (exec.signal.aborted) throw abortReason(exec.signal)
+        answer = `${fallbackMissionAnswer(goal, results)}\n\nFinal synthesis failed: ${errorMessage(error)}`
+      }
+      if (!answer.trim()) answer = fallbackMissionAnswer(goal, results)
+      return { status, answer: answer.slice(0, 16_000), results }
+    },
+  }
+}
+
 function currentModelSelection(agent) {
   try {
     return agent?.model?.current?.()
@@ -1004,6 +1700,8 @@ export function apply(ctx, config) {
   const definitions = []
   if (roles.worker.provider && roles.worker.model) {
     definitions.push(delegateTaskTool(ctx, config))
+    definitions.push(delegateTasksTool(ctx, config))
+    definitions.push(runMissionTool(ctx, config))
   }
   if (roles.vision.provider && roles.vision.model) {
     definitions.push(analyzeImageTool(ctx, config, analysisCache))
@@ -1142,4 +1840,12 @@ export function apply(ctx, config) {
       })
     })
   })
+}
+
+export const __testing = {
+  runWorkerTask,
+  runTaskGraph,
+  validateTaskGraph,
+  createMissionPlan,
+  collectStreamText,
 }
