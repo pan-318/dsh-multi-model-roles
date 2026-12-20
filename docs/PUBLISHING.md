@@ -2,12 +2,11 @@
 
 当前发布状态：
 
-- npm 包：`dsh-multi-model-roles@0.9.1`
+- npm 包：`dsh-multi-model-roles@0.10.1`
 - GitHub：<https://github.com/pan-318/dsh-multi-model-roles>
 - 许可证：MIT
 - 当前 DSH profile 使用 npm 版 `dsh-multi-model-roles`
 - 本目录 `E:\ds插件\插件1\dsh-model-roles` 是后续唯一开发源
-- 待发布版本：`0.10.1`（会话级执行模式；已打包到 `release/dsh-multi-model-roles-0.10.1.tgz`，发布后把 npm 包一行改为该版本）
 
 `package.json`、`cordis.patch.yml` 和 `client.js` 中的包名 / 模块 id 已统一为 `dsh-multi-model-roles`，`repository`、`homepage` 和 `bugs` 字段已指向 GitHub 仓库。
 
