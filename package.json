@@ -1,7 +1,7 @@
 {
   "name": "dsh-multi-model-roles",
-  "version": "0.8.0",
-  "description": "Adds a selectable Multi-model roles model to the DSH model picker with thinking-effort controls, task DAG delegation, automatic mission planning and result synthesis, image analysis, and image generation.",
+  "version": "0.9.1",
+  "description": "Adds a selectable Multi-model roles model to the DSH model picker with thinking-effort controls, tool-calling probes, task DAG delegation, automatic mission planning and result synthesis, token usage summaries, session-scoped vision cache, image analysis, and image generation.",
   "keywords": [
     "deepseek",
     "harness",

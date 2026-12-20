@@ -28,14 +28,17 @@ const ANALYSIS_CACHE_LIMIT = 24
 const ROLE_NAMES = ['primary', 'worker', 'vision']
 const EFFORT_ROLES = new Set(['worker', 'vision'])
 const TASK_DEFAULT_TIMEOUT_MS = 180_000
-const TASK_MIN_TIMEOUT_MS = 5_000
-const TASK_MAX_TIMEOUT_MS = 300_000
+const TASK_MIN_TIMEOUT_MS = 10_000
+const TASK_MAX_TIMEOUT_MS = 1_800_000
 const TASK_MAX_COUNT = 6
 const TASK_DEFAULT_CONCURRENCY = 2
-const TASK_MAX_CONCURRENCY = 3
+const TASK_MAX_CONCURRENCY = 6
 const MISSION_DEFAULT_MAX_TASKS = 4
 const MISSION_MAX_GOAL_LENGTH = 8_000
-const MISSION_TOOL_TIMEOUT_MS = 1_200_000
+const MISSION_TOOL_TIMEOUT_MS = 3_600_000
+const PROBE_SUCCESS_TTL_MS = 30 * 60_000
+const PROBE_FAILURE_TTL_MS = 2 * 60_000
+const PROBE_TOOL_NAME = 'model_roles_tool_probe'
 export const VIRTUAL_PROVIDER = 'model-roles'
 export const VIRTUAL_MODEL = 'multi'
 const VIRTUAL_PROVIDER_NAME = '分工模式'
@@ -104,7 +107,280 @@ export function normalizeConfig(input) {
     }
     providers.push(provider)
   }
-  return { roles: normalizeRoles(source.roles), imageProviders: providers }
+  return {
+    roles: normalizeRoles(source.roles),
+    imageProviders: providers,
+    limits: normalizeLimits(source.limits),
+  }
+}
+
+function normalizeInteger(value, fallback, minimum, maximum) {
+  if (value === undefined || value === null || value === '') return fallback
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.min(maximum, Math.max(minimum, Math.trunc(number)))
+}
+
+/**
+ * Normalize the user-facing task orchestration limits. The returned object is
+ * detached and always within the ranges the tools can safely enforce.
+ */
+export function normalizeLimits(input) {
+  const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+  const concurrencyInput = source.concurrency ?? source.max_concurrency ?? source.maxConcurrency
+  const timeoutInput = source.taskTimeoutMs ?? source.task_timeout_ms ?? source.taskTimeout
+  return {
+    concurrency: normalizeInteger(concurrencyInput, TASK_DEFAULT_CONCURRENCY, 1, TASK_MAX_CONCURRENCY),
+    taskTimeoutMs: normalizeInteger(timeoutInput, TASK_DEFAULT_TIMEOUT_MS, TASK_MIN_TIMEOUT_MS, TASK_MAX_TIMEOUT_MS),
+  }
+}
+
+function codedError(message, code) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+function readLimitInteger(value, name, minimum, maximum) {
+  const number = Number(value)
+  if (!Number.isInteger(number) || number < minimum || number > maximum) {
+    throw httpError(400, `${name} must be an integer between ${minimum} and ${maximum}.`, 'invalid_limits')
+  }
+  return number
+}
+
+function parseLimitsInput(raw, current) {
+  if (raw === undefined) return current
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw httpError(400, 'limits must be an object.', 'invalid_limits')
+  }
+  const source = raw
+  return {
+    concurrency: source.concurrency === undefined
+      ? current.concurrency
+      : readLimitInteger(source.concurrency, 'limits.concurrency', 1, TASK_MAX_CONCURRENCY),
+    taskTimeoutMs: source.taskTimeoutMs === undefined && source.task_timeout_ms === undefined
+      ? current.taskTimeoutMs
+      : readLimitInteger(
+        source.taskTimeoutMs ?? source.task_timeout_ms,
+        'limits.taskTimeoutMs',
+        TASK_MIN_TIMEOUT_MS,
+        TASK_MAX_TIMEOUT_MS,
+      ),
+  }
+}
+
+function emptyUsageBucket() {
+  return {
+    calls: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+  }
+}
+
+/** Create a detached per-role token/accounting tracker. */
+export function createUsageStats() {
+  return {
+    primary: emptyUsageBucket(),
+    worker: emptyUsageBucket(),
+    vision: emptyUsageBucket(),
+    image: emptyUsageBucket(),
+    models: {},
+  }
+}
+
+/**
+ * Add one model call or provider-reported usage block to one role bucket.
+ * `calls` defaults to one even when the provider reports no token usage.
+ */
+export function addUsage(stats, role, usage, meta = {}) {
+  if (stats === undefined || stats === null) return
+  const bucket = stats[role]
+  if (bucket === undefined) return
+  const calls = meta.calls ?? 1
+  bucket.calls += calls
+  if (usage !== undefined && usage !== null && typeof usage === 'object') {
+    const input = Number(usage.inputTokens)
+    const output = Number(usage.outputTokens)
+    bucket.inputTokens += Number.isFinite(input) ? input : 0
+    bucket.outputTokens += Number.isFinite(output) ? output : 0
+    bucket.cacheReadTokens += Number(usage.cacheReadTokens) || 0
+    bucket.cacheWriteTokens += Number(usage.cacheWriteTokens) || 0
+    bucket.reasoningTokens += Number(usage.reasoningTokens) || 0
+    bucket.totalTokens += Number(usage.totalTokens) || ((Number.isFinite(input) ? input : 0) + (Number.isFinite(output) ? output : 0))
+  }
+  if (typeof meta.provider === 'string' || typeof meta.model === 'string') {
+    const key = `${role}\u0000${meta.provider ?? ''}\u0000${meta.model ?? ''}`
+    const entry = stats.models[key] ?? (stats.models[key] = {
+      role,
+      provider: meta.provider ?? '',
+      model: meta.model ?? '',
+      calls: 0,
+    })
+    entry.calls += calls
+  }
+}
+
+/** Fold one tracker into another, including per-model call counts. */
+export function mergeUsage(target, source) {
+  if (target === undefined || target === null || source === undefined || source === null) return target
+  for (const role of ['primary', 'worker', 'vision', 'image']) {
+    const from = source[role]
+    const to = target[role]
+    if (from === undefined || to === undefined) continue
+    to.calls += from.calls
+    to.inputTokens += from.inputTokens
+    to.outputTokens += from.outputTokens
+    to.cacheReadTokens += from.cacheReadTokens
+    to.cacheWriteTokens += from.cacheWriteTokens
+    to.reasoningTokens += from.reasoningTokens
+    to.totalTokens += from.totalTokens
+  }
+  for (const [key, entry] of Object.entries(source.models ?? {})) {
+    const existing = target.models[key] ?? (target.models[key] = {
+      role: entry.role,
+      provider: entry.provider,
+      model: entry.model,
+      calls: 0,
+    })
+    existing.calls += entry.calls
+  }
+  return target
+}
+
+function taskUsageSnapshot(stats) {
+  const bucket = stats?.worker
+  if (bucket === undefined) return undefined
+  return {
+    calls: bucket.calls,
+    inputTokens: bucket.inputTokens,
+    outputTokens: bucket.outputTokens,
+    totalTokens: bucket.totalTokens,
+  }
+}
+
+/**
+ * Snapshot one tracker for tool output. Image generation calls are counted,
+ * but their vendors do not report token usage.
+ */
+export function snapshotUsage(stats) {
+  const roles = {}
+  const total = {
+    calls: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+  }
+  for (const role of ['primary', 'worker', 'vision', 'image']) {
+    const bucket = stats?.[role] ?? emptyUsageBucket()
+    roles[role] = {
+      calls: bucket.calls,
+      inputTokens: bucket.inputTokens,
+      outputTokens: bucket.outputTokens,
+      cacheReadTokens: bucket.cacheReadTokens,
+      cacheWriteTokens: bucket.cacheWriteTokens,
+      reasoningTokens: bucket.reasoningTokens,
+      totalTokens: bucket.totalTokens,
+      ...(role === 'image' ? { note: 'Image-generation APIs do not report token usage.' } : {}),
+    }
+    total.calls += bucket.calls
+    total.inputTokens += bucket.inputTokens
+    total.outputTokens += bucket.outputTokens
+    total.cacheReadTokens += bucket.cacheReadTokens
+    total.cacheWriteTokens += bucket.cacheWriteTokens
+    total.reasoningTokens += bucket.reasoningTokens
+    total.totalTokens += bucket.totalTokens
+  }
+  return {
+    totalSteps: total.calls,
+    roles,
+    callsByModel: Object.values(stats?.models ?? {})
+      .map(entry => ({ ...entry }))
+      .sort((left, right) => right.calls - left.calls || left.role.localeCompare(right.role)),
+    total,
+    note: 'Token counts use provider-reported usage when available; image-generation APIs do not report token usage.',
+  }
+}
+
+/**
+ * Sum the provider usage of a worker Session's durable assistant messages.
+ * Each assistant message is one model step, whether or not usage was reported.
+ */
+function recordSessionUsage(stats, session) {
+  if (stats === undefined || session === undefined || session === null) return
+  let events = []
+  try {
+    if (typeof session.snapshotEvents === 'function') events = session.snapshotEvents()
+    else if (typeof session.ownEvents === 'function') events = session.ownEvents()
+  } catch {
+    events = []
+  }
+  if (!Array.isArray(events)) return
+  for (const event of events) {
+    if (event?.type !== 'assistant/message') continue
+    const message = event.data?.message
+    addUsage(stats, 'worker', event.data?.usage, {
+      provider: message?.source?.provider ?? '',
+      model: message?.source?.model ?? '',
+      calls: 1,
+    })
+  }
+}
+
+const FATAL_FAILURE_CODES = new Set([
+  'INVALID_ARGUMENT', 'SCHEMA_INVALID', 'UNSUPPORTED', 'TOOL_CALLING_UNSUPPORTED',
+  'TOOL_CALLING_PROBE_FAILED',
+  'UNKNOWN_MODEL', 'PRIMARY_MODEL_NOT_CONFIGURED', 'MODEL_NOT_CONFIGURED',
+  'INVALID_API_KEY', 'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND',
+])
+const RETRYABLE_FAILURE_CODES = new Set([
+  'RATE_LIMITED', 'TOO_MANY_REQUESTS', 'TIMEOUT', 'NETWORK_ERROR', 'OVERLOADED',
+  'ACTIVATION_LIMIT_REACHED', 'PROVIDER_UNAVAILABLE',
+])
+
+function classifyFailure(message, { timedOut = false, code } = {}) {
+  if (timedOut) return { failureKind: 'retryable', retryable: true }
+  if (typeof code === 'string') {
+    if (FATAL_FAILURE_CODES.has(code)) return { failureKind: 'fatal', retryable: false }
+    if (RETRYABLE_FAILURE_CODES.has(code)) return { failureKind: 'retryable', retryable: true }
+  }
+  const text = String(message ?? '')
+  if (/invalid argument|schema|unsupported|not support|does not support|unknown model|invalid api key|unauthorized|forbidden|permission denied|\b(401|403|404)\b/i.test(text)) {
+    return { failureKind: 'fatal', retryable: false }
+  }
+  if (/429|rate.?limit|too many requests|timeout|timed out|timedout|econnreset|econnrefused|etimedout|enotfound|network|connection|socket|overload|temporarily|\b(500|502|503|504)\b|try again/i.test(text)) {
+    return { failureKind: 'retryable', retryable: true }
+  }
+  return { failureKind: 'fatal', retryable: false }
+}
+
+function declaredToolCalling(info) {
+  const candidates = [
+    info?.capabilities?.tools,
+    info?.capabilities?.toolCalling,
+    info?.capabilities?.tool_calling,
+    info?.toolCalling,
+    info?.tool_calling,
+    info?.tools,
+    info?.supportsTools,
+    info?.supportsToolCalling,
+    info?.functionCalling,
+  ]
+  for (const value of candidates) {
+    if (typeof value === 'boolean') return value
+    if (value !== undefined && value !== null && typeof value === 'object') {
+      const nested = value.supported ?? value.supportedTools ?? value.toolCalling
+      if (typeof nested === 'boolean') return nested
+    }
+  }
+  return undefined
 }
 
 function credentialKey(id) {
@@ -294,9 +570,11 @@ async function readCatalog(ctx) {
       const models = await Promise.all((group.models ?? []).map(async model => {
         let supportsImage = false
         let reasoning
+        let toolCalling
         try {
           const info = await ctx.llm.resolveModelInfo(group.id, model.id)
           supportsImage = Array.isArray(info.inputModalities) && info.inputModalities.includes('image')
+          toolCalling = declaredToolCalling(info)
           if (info.reasoning !== undefined) {
             reasoning = {
               efforts: info.reasoning.efforts.map(effort => ({
@@ -310,7 +588,13 @@ async function readCatalog(ctx) {
         } catch {
           supportsImage = false
         }
-        return { id: model.id, name: model.name, supportsImage, ...(reasoning === undefined ? {} : { reasoning }) }
+        return {
+          id: model.id,
+          name: model.name,
+          supportsImage,
+          ...(reasoning === undefined ? {} : { reasoning }),
+          ...(toolCalling === undefined ? {} : { toolCalling }),
+        }
       }))
       return { id: group.id, name: group.name, models }
     }))
@@ -353,6 +637,13 @@ async function validateRoles(ctx, input, providers) {
         )
       }
     }
+    if (roleName === 'worker' && found.toolCalling === false) {
+      throw httpError(
+        400,
+        `The selected execution model "${modelRouteLabel(route)}" declares that it does not support tool calling. Choose another execution model.`,
+        'unsupported_tool_calling',
+      )
+    }
   }
   const image = roles.image
   if (!image.providerId && !image.model) return roles
@@ -365,7 +656,7 @@ async function validateRoles(ctx, input, providers) {
   return roles
 }
 
-async function buildState(ctx, config) {
+async function buildState(ctx, config, runtime) {
   const normalized = normalizeConfig(config)
   const imageProviders = await Promise.all(normalized.imageProviders.map(async provider => ({
     ...provider,
@@ -374,9 +665,11 @@ async function buildState(ctx, config) {
   const catalog = await readCatalog(ctx)
   return {
     roles: normalized.roles,
+    limits: normalized.limits,
     imageProviders,
     catalog,
     visionGroups: catalog.visionGroups,
+    ...(runtime === undefined ? {} : { usage: snapshotUsage(runtime.usage) }),
   }
 }
 
@@ -457,7 +750,7 @@ function redactSecret(message, secret) {
   return message.split(secret).join('[REDACTED]')
 }
 
-async function testImageProvider(ctx, config, id) {
+async function testImageProvider(ctx, config, id, runtime) {
   const normalized = normalizeConfig(config)
   const provider = normalized.imageProviders.find(candidate => candidate.id === id)
   if (provider === undefined) {
@@ -472,6 +765,7 @@ async function testImageProvider(ctx, config, id) {
       { prompt: CONNECTION_TEST_PROMPT, size: '' },
       new AbortController().signal,
     )
+    addRoleUsage(runtime, undefined, 'image', generated.usage, { provider: provider.label, model: provider.model })
     return {
       ok: true,
       mediaType: generated.mediaType,
@@ -479,11 +773,37 @@ async function testImageProvider(ctx, config, id) {
       elapsedMs: Math.max(0, Date.now() - startedAt),
     }
   } catch (error) {
+    addRoleUsage(runtime, undefined, 'image', undefined, { provider: provider.label, model: provider.model })
     throw httpError(502, redactSecret(errorMessage(error), apiKey), 'image_connection_failed')
   }
 }
 
-async function handleApi(ctx, config, req, res) {
+function sessionModelHistory(session) {
+  let events = []
+  try {
+    if (typeof session?.snapshotEvents === 'function') events = session.snapshotEvents()
+    else if (typeof session?.ownEvents === 'function') events = session.ownEvents()
+  } catch {
+    events = []
+  }
+  if (!Array.isArray(events)) events = []
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'model/selection') continue
+    const data = event.data
+    if (data === null || typeof data !== 'object') continue
+    if (typeof data.provider !== 'string' || typeof data.model !== 'string') continue
+    const lastSelection = {
+      provider: data.provider,
+      model: data.model,
+      ...(typeof data.reasoningEffort === 'string' ? { reasoningEffort: data.reasoningEffort } : {}),
+    }
+    return { lastSelection, usedMultiModel: isVirtualModelSelection(lastSelection) }
+  }
+  return { lastSelection: undefined, usedMultiModel: false }
+}
+
+async function handleApi(ctx, config, runtime, req, res) {
   try {
     const url = new URL(req.url ?? '/', 'http://model-roles.local')
     if (!url.pathname.startsWith(API_PREFIX)) throw httpError(404, 'Not found.')
@@ -491,7 +811,7 @@ async function handleApi(ctx, config, req, res) {
     const method = (req.method ?? 'GET').toUpperCase()
 
     if (suffix === '/state' && method === 'GET') {
-      sendJson(res, 200, await buildState(ctx, config))
+      sendJson(res, 200, await buildState(ctx, config, runtime))
       return
     }
 
@@ -499,7 +819,13 @@ async function handleApi(ctx, config, req, res) {
       const body = await readJson(req)
       const normalized = normalizeConfig(config)
       const roles = await validateRoles(ctx, body.roles, normalized.imageProviders)
-      await writeConfig(ctx, { roles })
+      const limits = parseLimitsInput(body.limits, normalized.limits)
+      const previousWorker = normalized.roles.worker
+      const workerChanged = previousWorker.provider !== roles.worker.provider
+        || previousWorker.model !== roles.worker.model
+        || previousWorker.reasoningEffort !== roles.worker.reasoningEffort
+      await writeConfig(ctx, { roles, limits })
+      if (workerChanged) runtime?.probeCache?.clear()
       sendJson(res, 200, { ok: true })
       return
     }
@@ -525,9 +851,48 @@ async function handleApi(ctx, config, req, res) {
         return
       }
       if (parts.length === 2 && parts[1] === 'test' && method === 'POST') {
-        sendJson(res, 200, await testImageProvider(ctx, config, id))
+        sendJson(res, 200, await testImageProvider(ctx, config, id, runtime))
         return
       }
+    }
+
+    if (suffix === '/session-state' && method === 'GET') {
+      const sessionId = url.searchParams.get('sessionId') ?? ''
+      if (sessionId === '') throw httpError(400, 'sessionId is required.', 'missing_session_id')
+      const agent = ctx.agents.get(sessionId)
+      const session = agent?.session ?? ctx.get?.('sessions')?.get?.(sessionId)
+      const history = sessionModelHistory(session)
+      const current = currentModelSelection(agent) ?? history.lastSelection
+      const normalized = normalizeConfig(config)
+      const primary = normalized.roles.primary
+      const primaryConfigured = Boolean(primary.provider && primary.model)
+      const isVirtual = isVirtualModelSelection(current)
+      const resumePrompt = primaryConfigured
+        && !isVirtual
+        && history.usedMultiModel
+        && runtime?.resumeCandidates?.has(sessionId) === true
+        && runtime?.dismissedResume?.has(sessionId) !== true
+      sendJson(res, 200, {
+        sessionId,
+        currentSelection: current ?? null,
+        isVirtual,
+        previouslyUsedMultiModel: history.usedMultiModel,
+        primaryConfigured,
+        primary: { provider: primary.provider, model: primary.model },
+        resumePrompt,
+        limits: normalized.limits,
+      })
+      return
+    }
+
+    if (suffix === '/session-state/dismiss' && method === 'POST') {
+      const body = await readJson(req)
+      const sessionId = cleanText(body.sessionId)
+      if (sessionId === '') throw httpError(400, 'sessionId is required.', 'missing_session_id')
+      runtime?.resumeCandidates?.delete(sessionId)
+      runtime?.dismissedResume?.add(sessionId)
+      sendJson(res, 200, { ok: true })
+      return
     }
 
     throw httpError(404, 'Not found.')
@@ -546,7 +911,124 @@ function requireArgumentObject(raw) {
   return raw
 }
 
-function delegateTaskTool(ctx, config) {
+const PROBE_TOOL = {
+  name: PROBE_TOOL_NAME,
+  description: 'Probe whether this model can invoke a tool.',
+  parameters: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['ok'],
+    properties: { ok: { type: 'boolean' } },
+  },
+}
+
+function recordStreamCallUsage(usage, options, usageBlock) {
+  if (usage === undefined || usage === null) return
+  const targets = usage.targets ?? [{ stats: usage.stats, role: usage.role }]
+  for (const target of targets) {
+    if (target?.stats === undefined) continue
+    addUsage(target.stats, target.role ?? usage.role ?? 'primary', usageBlock, {
+      provider: options.provider,
+      model: options.model,
+      calls: usage.calls ?? 1,
+    })
+  }
+}
+
+/**
+ * First-use capability probe for a worker route. DSH model metadata has no
+ * standard tool-calling declaration today; when a future adapter provides one
+ * (for example `capabilities.tools`), it is honored before spending a probe.
+ */
+async function ensureToolCalling(ctx, runtime, route, signal, usage) {
+  const info = await verifyLlmRoute(ctx, route, 'execution', signal)
+  const declared = declaredToolCalling(info)
+  if (declared === false) {
+    throw codedError(
+      `The configured execution model "${modelRouteLabel(route)}" declares that it does not support tool calling. Choose another execution model in Settings → Models → Model roles.`,
+      'TOOL_CALLING_UNSUPPORTED',
+    )
+  }
+  if (declared === true) return
+  const cache = runtime?.probeCache
+  const key = `${route.provider}\u0000${route.model}\u0000${route.reasoningEffort ?? ''}`
+  const cached = cache?.get(key)
+  if (cached !== undefined) {
+    const ttl = cached.supported ? PROBE_SUCCESS_TTL_MS : PROBE_FAILURE_TTL_MS
+    if (Date.now() - cached.at < ttl) {
+      if (!cached.supported) throw codedError(cached.message, 'TOOL_CALLING_UNSUPPORTED')
+      return
+    }
+    cache.delete(key)
+  }
+  let usageBlock
+  let failure
+  let sawToolCall = false
+  try {
+    for await (const chunk of ctx.llm.stream({
+      provider: route.provider,
+      model: route.model,
+      ...(route.reasoningEffort === undefined || route.reasoningEffort === ''
+        ? {}
+        : { reasoningEffort: route.reasoningEffort }),
+      system: 'You are connected to a tool-calling interface. Call the provided tool exactly once with {"ok":true}. Do not write any text.',
+      messages: [{
+        role: 'user',
+        content: [{ type: 'text', text: `Call ${PROBE_TOOL_NAME} now.` }],
+      }],
+      tools: [PROBE_TOOL],
+      maxTokens: 256,
+      signal,
+    })) {
+      if (chunk?.type === 'usage') usageBlock = chunk.usage
+      else if (chunk?.type === 'tool-call-delta') sawToolCall = true
+      else if (chunk?.type === 'block-end' && chunk.block?.type === 'tool-call') sawToolCall = true
+      else if (chunk?.type === 'finish') {
+        if (chunk.reason?.kind === 'tool-calls') sawToolCall = true
+        if (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted') failure = chunk.reason.failure
+      }
+    }
+  } catch (error) {
+    if (signal?.aborted) throw abortReason(signal)
+    failure = { message: errorMessage(error) }
+  }
+  recordStreamCallUsage(usage, { provider: route.provider, model: route.model }, usageBlock)
+  if (signal?.aborted) throw abortReason(signal)
+  if (sawToolCall && failure === undefined) {
+    cache?.set(key, { supported: true, at: Date.now() })
+    return
+  }
+  const detail = failure?.message ? ` The provider reported: ${failure.message}` : ''
+  const message = `The configured execution model "${modelRouteLabel(route)}" did not call the probe tool, so this plugin cannot verify that it supports tool calling. Choose another execution model in Settings → Models → Model roles.${detail}`
+  cache?.set(key, { supported: false, at: Date.now(), message })
+  throw codedError(message, failure === undefined ? 'TOOL_CALLING_UNSUPPORTED' : 'TOOL_CALLING_PROBE_FAILED')
+}
+
+async function startActivationSerialized(ctx, runtime, spec, parent, tools, usageSink) {
+  if (runtime === undefined) return startActivationWithCapacity(ctx, spec)
+  const previous = runtime.startLock ?? Promise.resolve()
+  let release
+  const current = new Promise(resolve => { release = resolve })
+  runtime.startLock = previous.then(() => current)
+  await previous
+  const pending = {
+    parentId: parent.id,
+    provider: spec.agentOptions?.provider ?? '',
+    model: spec.agentOptions?.model ?? '',
+    tools: Array.isArray(tools) ? [...tools] : [],
+    usageSink,
+  }
+  runtime.pendingWorkerStarts.push(pending)
+  try {
+    return await startActivationWithCapacity(ctx, spec)
+  } finally {
+    const index = runtime.pendingWorkerStarts.indexOf(pending)
+    if (index >= 0) runtime.pendingWorkerStarts.splice(index, 1)
+    release()
+  }
+}
+
+function delegateTaskTool(ctx, config, runtime) {
   return {
     name: 'delegate_task',
     host: 'independent',
@@ -593,6 +1075,7 @@ function delegateTaskTool(ctx, config) {
       await verifyLlmRoute(ctx, worker, 'execution', exec.signal)
       const parent = exec.agent
       if (parent === undefined) throw new Error('delegate_task requires a calling agent.')
+      await ensureToolCalling(ctx, runtime, worker, exec.signal, runtime === undefined ? undefined : { stats: runtime.usage, role: 'worker' })
       const provider = ctx.subagents.getProvider('spawn')
       if (provider === undefined) throw new Error('The in-process subagent provider "spawn" is not installed.')
       if (!provider.capabilities.agentOptions) {
@@ -600,7 +1083,7 @@ function delegateTaskTool(ctx, config) {
       }
       const configuredMaxDepth = ctx.subagents.resolveMaxDepth()
       const maxDepth = configuredMaxDepth === undefined ? 1 : Math.min(configuredMaxDepth, 1)
-      const started = await ctx.subagents.startActivation({
+      const spec = {
         provider: 'spawn',
         label: description.slice(0, 160),
         prompt: [{ type: 'text', text: prompt }],
@@ -613,25 +1096,34 @@ function delegateTaskTool(ctx, config) {
         maxDepth,
         signal: exec.signal,
         delivery: 'parent',
-      })
+      }
+      const started = await startActivationSerialized(ctx, runtime, spec, parent, [])
+      if (runtime !== undefined) runtime.startedChildren.add(started.childId)
       return { name: started.name }
     },
   }
 }
 
-async function collectStreamText(ctx, options, signal) {
+async function collectStreamText(ctx, options, signal, usage) {
   const deltas = new Map()
   const finalText = new Map()
   let failure
-  for await (const chunk of ctx.llm.stream(options)) {
-    if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
-      const index = chunk.index ?? 0
-      deltas.set(index, `${deltas.get(index) ?? ''}${chunk.text}`)
-    } else if (chunk?.type === 'block-end' && chunk.block?.type === 'text') {
-      finalText.set(chunk.index ?? 0, chunk.block.text)
-    } else if (chunk?.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
-      failure = chunk.reason.failure
+  let usageBlock
+  try {
+    for await (const chunk of ctx.llm.stream(options)) {
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+        const index = chunk.index ?? 0
+        deltas.set(index, `${deltas.get(index) ?? ''}${chunk.text}`)
+      } else if (chunk?.type === 'block-end' && chunk.block?.type === 'text') {
+        finalText.set(chunk.index ?? 0, chunk.block.text)
+      } else if (chunk?.type === 'usage') {
+        usageBlock = chunk.usage
+      } else if (chunk?.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
+        failure = chunk.reason.failure
+      }
     }
+  } finally {
+    recordStreamCallUsage(usage, options, usageBlock)
   }
   if (failure !== undefined) {
     if (signal?.aborted) throw abortReason(signal)
@@ -650,7 +1142,7 @@ async function collectStreamText(ctx, options, signal) {
     .trim()
 }
 
-async function readAnalysisText(ctx, route, question, image, signal) {
+async function readAnalysisText(ctx, route, question, image, signal, usage) {
   return collectStreamText(ctx, {
     provider: route.provider,
     model: route.model,
@@ -668,7 +1160,7 @@ async function readAnalysisText(ctx, route, question, image, signal) {
       ],
     }],
     signal,
-  }, signal)
+  }, signal, usage)
 }
 
 function cacheRead(cache, key) {
@@ -686,13 +1178,48 @@ function cacheWrite(cache, key, value) {
   while (cache.size > ANALYSIS_CACHE_LIMIT) cache.delete(cache.keys().next().value)
 }
 
-function analyzeImageTool(ctx, config, analysisCache) {
+function analysisCacheScope(agent) {
+  return String(agent?.session?.header?.parentSession ?? agent?.session?.id ?? '__default__')
+}
+
+function analysisCacheFor(runtime, agent) {
+  if (runtime === undefined) return new Map()
+  const key = analysisCacheScope(agent)
+  let cache = runtime.analysisCaches.get(key)
+  if (cache === undefined) {
+    cache = new Map()
+    runtime.analysisCaches.set(key, cache)
+  }
+  return cache
+}
+
+function roleUsageTargets(runtime, agent, role) {
+  if (runtime === undefined) return undefined
+  const targets = [{ stats: runtime.usage, role }]
+  const sink = runtime.agentUsageSinks?.get(agent?.id)
+  if (sink !== undefined) targets.push({ stats: sink, role })
+  return { role, targets }
+}
+
+function addRoleUsage(runtime, agent, role, usage, meta) {
+  if (runtime === undefined) return
+  const targets = roleUsageTargets(runtime, agent, role)?.targets ?? []
+  for (const target of targets) {
+    addUsage(target.stats, role, usage, {
+      provider: meta?.provider,
+      model: meta?.model,
+      calls: meta?.calls ?? 1,
+    })
+  }
+}
+
+function analyzeImageTool(ctx, config, runtime) {
   return {
     name: 'analyze_image',
     description:
       'Ask the vision model chosen in Settings → Models → Model roles about an image file in the current workspace. '
       + 'The image and question go only to that model; this tool returns its textual answer and never returns image bytes. '
-      + 'Use it when the main model cannot inspect an image directly. Repeated identical file-content + question + vision-model combinations reuse an in-memory result while the plugin stays loaded.',
+      + 'Use it when the main model cannot inspect an image directly. Repeated identical file-content + question + vision-model combinations reuse a per-session, image-hash-keyed cache shared by the session and its workers while the plugin stays loaded.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -742,15 +1269,23 @@ function analyzeImageTool(ctx, config, analysisCache) {
       const mediaType = detectImageMediaType(bytes)
       if (mediaType === undefined) throw new Error('Unsupported image file. Expected PNG, JPEG, WebP, or GIF bytes.')
       const cacheKey = createHash('sha256')
-        .update(`${vision.provider}\0${vision.model}\0${question}\0`)
+        .update(`${vision.provider}\0${vision.model}\0${vision.reasoningEffort ?? ''}\0${question}\0`)
         .update(bytes)
         .digest('hex')
+      const analysisCache = analysisCacheFor(runtime, exec.agent)
       const cached = cacheRead(analysisCache, cacheKey)
       if (cached !== undefined) return { text: cached }
       const image = await ctx.attachments.saveImage({ data: bytes, mediaType, name: path.basename(absolute) })
       let text
       try {
-        text = await readAnalysisText(ctx, vision, question, image, exec.signal)
+        text = await readAnalysisText(
+          ctx,
+          vision,
+          question,
+          image,
+          exec.signal,
+          roleUsageTargets(runtime, exec.agent, 'vision'),
+        )
       } catch (error) {
         throw new Error(`Vision model request failed: ${errorMessage(error)}`)
       }
@@ -765,11 +1300,11 @@ function extractProviderError(body) {
   try {
     const parsed = JSON.parse(body)
     const message = parsed?.error?.message ?? parsed?.message ?? parsed?.error
-    if (typeof message === 'string' && message.trim() !== '') return message.trim().slice(0, 600)
+    if (typeof message === 'string' && message.trim() !== '') return message.trim().slice(0, 2_000)
   } catch {
     // Fall back to the bounded raw body.
   }
-  return body.trim().slice(0, 600)
+  return body.trim().slice(0, 2_000)
 }
 
 async function requestGeneratedImage(provider, apiKey, args, signal) {
@@ -836,10 +1371,14 @@ async function requestGeneratedImage(provider, apiKey, args, signal) {
   if (bytes.length > MAX_GENERATED_IMAGE_BYTES) throw new Error('Generated image exceeds the 64 MiB limit.')
   const mediaType = detectImageMediaType(bytes)
   if (mediaType === undefined) throw new Error('Image API returned bytes that are not PNG, JPEG, WebP, or GIF.')
-  return { bytes, mediaType }
+  const usage = payload?.usage !== null && typeof payload?.usage === 'object'
+    && (Number.isFinite(Number(payload.usage.inputTokens)) || Number.isFinite(Number(payload.usage.outputTokens)))
+    ? payload.usage
+    : undefined
+  return { bytes, mediaType, ...(usage === undefined ? {} : { usage }) }
 }
 
-function generateImageTool(ctx, config) {
+function generateImageTool(ctx, config, runtime) {
   return {
     name: 'generate_image',
     description:
@@ -898,7 +1437,14 @@ function generateImageTool(ctx, config) {
       if (selected.model !== provider.model) throw new Error('The selected image model is stale. Choose it again in Settings → Models → Model roles.')
       const cwd = await workspaceRoot(ctx, exec.agent, exec.signal)
       const apiKey = await storedApiKey(ctx.credentials, provider.id)
-      const generated = await requestGeneratedImage(provider, apiKey, { prompt, size }, exec.signal)
+      let generated
+      try {
+        generated = await requestGeneratedImage(provider, apiKey, { prompt, size }, exec.signal)
+      } catch (error) {
+        addRoleUsage(runtime, exec.agent, 'image', undefined, { provider: provider.label, model: provider.model })
+        throw error
+      }
+      addRoleUsage(runtime, exec.agent, 'image', generated.usage, { provider: provider.label, model: provider.model })
       const savedPath = await saveGeneratedImage(cwd, filename, generated.bytes, generated.mediaType)
       return { path: savedPath, mediaType: generated.mediaType, bytes: generated.bytes.length }
     },
@@ -924,7 +1470,7 @@ const BATCH_TASK_RESULT_SCHEMA = {
   additionalProperties: false,
   required: [
     'id', 'description', 'status', 'summary', 'findings', 'changedFiles',
-    'tests', 'confidence', 'blockers', 'structured',
+    'tests', 'confidence', 'blockers', 'structured', 'retryable', 'failureKind',
   ],
   properties: {
     id: { type: 'string' },
@@ -937,28 +1483,108 @@ const BATCH_TASK_RESULT_SCHEMA = {
     confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
     blockers: { type: 'array', items: { type: 'string' } },
     structured: { type: 'boolean' },
+    retryable: { type: 'boolean' },
+    failureKind: { type: 'string', enum: ['retryable', 'fatal', 'none'] },
+    skipReason: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['dependency', 'status'],
+      properties: {
+        dependency: { type: 'string' },
+        status: { type: 'string' },
+      },
+    },
+    usage: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['calls', 'inputTokens', 'outputTokens', 'totalTokens'],
+      properties: {
+        calls: { type: 'integer' },
+        inputTokens: { type: 'integer' },
+        outputTokens: { type: 'integer' },
+        totalTokens: { type: 'integer' },
+      },
+    },
     error: { type: 'string' },
+  },
+}
+
+const USAGE_BUCKET_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'calls', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens',
+    'reasoningTokens', 'totalTokens',
+  ],
+  properties: {
+    calls: { type: 'integer' },
+    inputTokens: { type: 'integer' },
+    outputTokens: { type: 'integer' },
+    cacheReadTokens: { type: 'integer' },
+    cacheWriteTokens: { type: 'integer' },
+    reasoningTokens: { type: 'integer' },
+    totalTokens: { type: 'integer' },
+    note: { type: 'string' },
+  },
+}
+
+const USAGE_SUMMARY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['totalSteps', 'roles', 'callsByModel', 'total', 'note'],
+  properties: {
+    totalSteps: { type: 'integer' },
+    roles: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['primary', 'worker', 'vision', 'image'],
+      properties: {
+        primary: USAGE_BUCKET_SCHEMA,
+        worker: USAGE_BUCKET_SCHEMA,
+        vision: USAGE_BUCKET_SCHEMA,
+        image: USAGE_BUCKET_SCHEMA,
+      },
+    },
+    callsByModel: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['role', 'provider', 'model', 'calls'],
+        properties: {
+          role: { type: 'string' },
+          provider: { type: 'string' },
+          model: { type: 'string' },
+          calls: { type: 'integer' },
+        },
+      },
+    },
+    total: USAGE_BUCKET_SCHEMA,
+    note: { type: 'string' },
   },
 }
 
 const BATCH_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['summary', 'results'],
+  required: ['summary', 'results', 'retryableTasks', 'usage'],
   properties: {
     summary: { type: 'string' },
     results: { type: 'array', items: BATCH_TASK_RESULT_SCHEMA },
+    retryableTasks: { type: 'array', items: { type: 'string' } },
+    usage: USAGE_SUMMARY_SCHEMA,
   },
 }
 
 const MISSION_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['status', 'answer', 'results'],
+  required: ['status', 'answer', 'results', 'usage'],
   properties: {
     status: { type: 'string', enum: ['completed', 'partial', 'failed'] },
     answer: { type: 'string' },
     results: { type: 'array', items: BATCH_TASK_RESULT_SCHEMA },
+    usage: USAGE_SUMMARY_SCHEMA,
   },
 }
 
@@ -970,9 +1596,9 @@ function readIntegerArgument(value, name, fallback, minimum, maximum) {
   return value
 }
 
-function readTaskTimeout(raw) {
+function readTaskTimeout(raw, fallback = TASK_DEFAULT_TIMEOUT_MS) {
   const value = raw?.timeout_ms ?? raw?.timeoutMs
-  if (value === undefined || value === null) return TASK_DEFAULT_TIMEOUT_MS
+  if (value === undefined || value === null) return fallback
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     throw new Error('Task timeout_ms must be a positive number.')
   }
@@ -986,7 +1612,7 @@ function taskStringList(value) {
     .map(item => item.trim()))]
 }
 
-function normalizeTaskSpec(raw, index) {
+function normalizeTaskSpec(raw, index, defaultTimeout = TASK_DEFAULT_TIMEOUT_MS) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error(`Task ${index + 1} must be an object.`)
   }
@@ -1001,14 +1627,16 @@ function normalizeTaskSpec(raw, index) {
     description,
     prompt,
     depends_on: taskStringList(raw.depends_on ?? raw.dependsOn),
-    timeout_ms: readTaskTimeout(raw),
+    timeout_ms: readTaskTimeout(raw, defaultTimeout),
+    needs_vision: raw.needs_vision === true || raw.needsVision === true,
+    needs_image_gen: raw.needs_image_gen === true || raw.needsImageGen === true,
   }
 }
 
-function validateTaskGraph(rawTasks, maxTasks = TASK_MAX_COUNT) {
+function validateTaskGraph(rawTasks, maxTasks = TASK_MAX_COUNT, defaultTimeout = TASK_DEFAULT_TIMEOUT_MS) {
   if (!Array.isArray(rawTasks) || rawTasks.length === 0) throw new Error('At least one task is required.')
   if (rawTasks.length > maxTasks) throw new Error(`At most ${maxTasks} tasks can be planned for one delegation.`)
-  const tasks = rawTasks.map(normalizeTaskSpec)
+  const tasks = rawTasks.map((task, index) => normalizeTaskSpec(task, index, defaultTimeout))
   const byId = new Map()
   for (const task of tasks) {
     if (byId.has(task.id)) throw new Error(`Duplicate task id "${task.id}".`)
@@ -1033,8 +1661,8 @@ function validateTaskGraph(rawTasks, maxTasks = TASK_MAX_COUNT) {
   return tasks
 }
 
-function taskConcurrency(ctx, parent, requested) {
-  const preferred = requested ?? TASK_DEFAULT_CONCURRENCY
+function taskConcurrency(ctx, parent, requested, fallback = TASK_DEFAULT_CONCURRENCY) {
+  const preferred = requested ?? fallback
   let available = TASK_MAX_CONCURRENCY
   try {
     const capacity = ctx.subagents.capacityOf(parent)
@@ -1146,30 +1774,42 @@ function taskResultObject(task, fields) {
     confidence: fields.confidence ?? 'low',
     blockers: fields.blockers ?? [],
     structured: fields.structured === true,
+    retryable: fields.retryable === true,
+    failureKind: fields.failureKind ?? 'none',
+    ...(fields.skipReason === undefined ? {} : { skipReason: fields.skipReason }),
+    ...(fields.usage === undefined ? {} : { usage: fields.usage }),
     ...(fields.error === undefined ? {} : { error: fields.error }),
   }
 }
 
-function failedTaskResult(task, status, message) {
+function failedTaskResult(task, status, message, options = {}) {
   const summary = message.slice(0, 4_000)
+  const classified = classifyFailure(summary, { timedOut: status === 'timed_out', code: options.code })
   return taskResultObject(task, {
     status,
     summary,
     blockers: [summary],
     confidence: 'low',
     structured: false,
+    retryable: classified.retryable,
+    failureKind: classified.failureKind,
     error: summary,
   })
 }
 
-function skippedTaskResult(task, failedDependency) {
-  const message = `Skipped because prerequisite task "${failedDependency}" did not complete successfully.`
+function skippedTaskResult(task, failedDependency, dependencyResult) {
+  const dependencyStatus = dependencyResult?.status ?? 'failed'
+  const reason = dependencyResult?.failureKind === 'retryable' ? 'retryable failure' : 'failure'
+  const message = `Skipped because prerequisite task "${failedDependency}" ended with status "${dependencyStatus}" (${reason}) and did not complete successfully.`
   return taskResultObject(task, {
     status: 'skipped',
     summary: message,
     blockers: [message],
     confidence: 'low',
     structured: false,
+    retryable: dependencyResult?.retryable === true,
+    failureKind: dependencyResult?.retryable === true ? 'retryable' : 'fatal',
+    skipReason: { dependency: failedDependency, status: dependencyStatus },
   })
 }
 
@@ -1189,24 +1829,35 @@ function completedTaskResult(task, result) {
     status: 'completed',
     ...normalizedWorkerPayload(payload, fallbackText),
     structured,
+    retryable: false,
+    failureKind: 'none',
   })
 }
 
 function buildWorkerPrompt(task, dependencies) {
   const dependencyBlock = dependencies.length === 0
     ? ''
-    : `## Results from prerequisite tasks\n${dependencies.map(result => `### ${result.id} (${result.description})\n${JSON.stringify({ summary: result.summary, findings: result.findings, changedFiles: result.changedFiles, tests: result.tests, confidence: result.confidence, blockers: result.blockers }, null, 2)}`).join('\n\n')}`
+    : `## Results from prerequisite tasks\n${dependencies.map(result => `### ${result.id} (${result.description})\n${JSON.stringify({ status: result.status, summary: result.summary, findings: result.findings, changedFiles: result.changedFiles, tests: result.tests, confidence: result.confidence, blockers: result.blockers }, null, 2)}`).join('\n\n')}`
+  const toolNotes = []
+  if (task.needs_vision) {
+    toolNotes.push('- You may call `analyze_image` with a workspace image path and a question when you need to inspect an image. Use it only for images and report only its textual findings.')
+  }
+  if (task.needs_image_gen) {
+    toolNotes.push('- You may call `generate_image` when the task needs a new image; it saves the generated file inside the workspace. The resulting path is the authoritative output.')
+  }
   return [
     'You are a fresh worker subagent for another agent in the current workspace. Complete this task using your available tools. You do not see the parent conversation.',
     `# Task: ${task.description} (id: ${task.id})`,
     task.prompt,
     dependencyBlock,
-    '## Working rules\n- Work only on this task. Do not delegate further.\n- Respect existing project conventions and verify your work when possible.\n- Return a single JSON object matching the required output schema: summary, findings, changedFiles, tests, confidence, blockers. Use empty arrays when a field does not apply and do not wrap the JSON in prose.',
+    `## Working rules\n- Work only on this task. Do not delegate further.\n- Respect existing project conventions and verify your work when possible.\n${toolNotes.join('\n')}${toolNotes.length > 0 ? '\n' : ''}- Return a single JSON object matching the required output schema: summary, findings, changedFiles, tests, confidence, blockers. Use empty arrays when a field does not apply and do not wrap the JSON in prose.`,
   ].filter(Boolean).join('\n\n')
 }
 
-async function runWorkerTask(ctx, parent, worker, task, dependencies, signal) {
+async function runWorkerTask(ctx, parent, worker, task, dependencies, signal, runtime, runUsage) {
   if (signal.aborted) throw abortReason(signal)
+  const taskUsage = createUsageStats()
+  let outcome
   const controller = new AbortController()
   let timedOut = false
   const onAbort = () => controller.abort(abortReason(signal))
@@ -1219,7 +1870,13 @@ async function runWorkerTask(ctx, parent, worker, task, dependencies, signal) {
   }, task.timeout_ms)
   let activation
   try {
-    activation = await startActivationWithCapacity(ctx, {
+    const requestedTools = []
+    if (task.needs_vision) requestedTools.push('analyze_image')
+    if (task.needs_image_gen) requestedTools.push('generate_image')
+    const tools = runtime?.toolNames === undefined
+      ? requestedTools
+      : requestedTools.filter(name => runtime.toolNames.includes(name))
+    activation = await startActivationSerialized(ctx, runtime, {
       provider: 'spawn',
       label: task.description.slice(0, 160),
       prompt: [{ type: 'text', text: buildWorkerPrompt(task, dependencies) }],
@@ -1233,29 +1890,55 @@ async function runWorkerTask(ctx, parent, worker, task, dependencies, signal) {
       maxDepth: delegationMaxDepth(ctx),
       signal: controller.signal,
       delivery: 'caller',
-    })
+    }, parent, tools, runUsage)
+    if (runtime !== undefined) {
+      runtime.startedChildren.add(activation.childId)
+      runtime.deferredUsageChildren.add(activation.childId)
+    }
     let result
     try {
       result = await activation.result
     } catch (error) {
       if (signal.aborted) throw abortReason(signal)
-      if (timedOut) return failedTaskResult(task, 'timed_out', `Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
-      return failedTaskResult(task, 'failed', errorMessage(error))
+      if (timedOut) outcome = failedTaskResult(task, 'timed_out', `Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
+      else outcome = failedTaskResult(task, 'failed', errorMessage(error), { code: error?.code })
+      return outcome
     }
     if (signal.aborted) throw abortReason(signal)
-    if (timedOut) return failedTaskResult(task, 'timed_out', `Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
-    if (result.stopReason !== 'completed') {
-      return failedTaskResult(task, 'failed', result.diagnostic || `Worker stopped with reason "${result.stopReason}".`)
+    if (timedOut) {
+      outcome = failedTaskResult(task, 'timed_out', `Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
+      return outcome
     }
-    return completedTaskResult(task, result)
+    if (result.stopReason !== 'completed') {
+      outcome = failedTaskResult(task, 'failed', result.diagnostic || `Worker stopped with reason "${result.stopReason}".`)
+      return outcome
+    }
+    outcome = completedTaskResult(task, result)
+    return outcome
   } catch (error) {
     if (signal.aborted) throw abortReason(signal)
-    if (timedOut) return failedTaskResult(task, 'timed_out', `Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
-    return failedTaskResult(task, 'failed', errorMessage(error))
+    outcome = timedOut
+      ? failedTaskResult(task, 'timed_out', `Task "${task.id}" timed out after ${Math.round(task.timeout_ms / 1000)} seconds.`)
+      : failedTaskResult(task, 'failed', errorMessage(error), { code: error?.code })
+    return outcome
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', onAbort)
     if (activation !== undefined) {
+      try {
+        const session = ctx.get?.('sessions')?.get?.(activation.childId)
+        if (session !== undefined) {
+          recordSessionUsage(taskUsage, session)
+          mergeUsage(runUsage, taskUsage)
+          mergeUsage(runtime?.usage, taskUsage)
+          runtime?.countedChildren?.add(activation.childId)
+        }
+      } catch {
+        // Usage accounting is best-effort; task outcomes stay authoritative.
+      }
+      runtime?.deferredUsageChildren?.delete(activation.childId)
+      const usageSnapshot = taskUsage.worker.calls > 0 ? taskUsageSnapshot(taskUsage) : undefined
+      if (outcome !== undefined && usageSnapshot !== undefined) outcome.usage = usageSnapshot
       try {
         await activation.dispose()
       } catch {
@@ -1291,7 +1974,7 @@ async function runTaskGraph(tasks, runTask, { signal, concurrency }) {
         if (!task.depends_on.every(dependency => results.has(dependency))) continue
         const failedDependency = task.depends_on.find(dependency => results.get(dependency).status !== 'completed')
         if (failedDependency !== undefined) {
-          results.set(task.id, skippedTaskResult(task, failedDependency))
+          results.set(task.id, skippedTaskResult(task, failedDependency, results.get(failedDependency)))
           launched += 1
           continue
         }
@@ -1327,11 +2010,25 @@ async function runTaskGraph(tasks, runTask, { signal, concurrency }) {
 function summarizeTaskResults(results) {
   const counts = { completed: 0, failed: 0, skipped: 0, timed_out: 0 }
   for (const result of results) counts[result.status] += 1
+  const retryable = results.filter(result => result.retryable === true && result.status !== 'completed').length
   return `Completed ${counts.completed}/${results.length} tasks`
     + (counts.failed ? `, failed ${counts.failed}` : '')
     + (counts.timed_out ? `, timed out ${counts.timed_out}` : '')
     + (counts.skipped ? `, skipped ${counts.skipped}` : '')
+    + (retryable ? `, retryable ${retryable}` : '')
     + '.'
+}
+
+function validateTaskCapabilities(tasks, runtime) {
+  if (runtime?.toolNames === undefined) return
+  for (const task of tasks) {
+    if (task.needs_vision && !runtime.toolNames.includes('analyze_image')) {
+      throw new Error(`Task "${task.id}" has needs_vision=true, but no vision model is configured. Configure a vision model in Settings → Models → Model roles, or remove needs_vision from this task.`)
+    }
+    if (task.needs_image_gen && !runtime.toolNames.includes('generate_image')) {
+      throw new Error(`Task "${task.id}" has needs_image_gen=true, but no image API is configured. Configure an image API in Settings → Models → Model roles, or remove needs_image_gen from this task.`)
+    }
+  }
 }
 
 function boundedJsonText(value, limit = 24_000) {
@@ -1343,14 +2040,14 @@ function renderBatchValue(value) {
   return [{ type: 'text', text: boundedJsonText(value) }]
 }
 
-function delegateTasksTool(ctx, config) {
+function delegateTasksTool(ctx, config, runtime) {
   return {
     name: 'delegate_tasks',
     timeoutMs: MISSION_TOOL_TIMEOUT_MS,
     description:
       'Start a batch of fresh worker subagents on the configured execution model, wait for them, and return their structured results together. '
       + 'Tasks may list IDs in depends_on; the plugin respects the dependency graph, runs independent tasks concurrently, passes prerequisite results into dependent task prompts, and skips tasks whose prerequisite failed. '
-      + 'Each worker has its own context and normal workspace tools, not this conversation or the vision/image role tools. '
+      + 'Each worker has its own context and normal workspace tools, not this conversation. A task may set needs_vision or needs_image_gen to whitelist analyze_image or generate_image for that worker only. '
       + 'Use this when you already know the small set of tasks to delegate; use delegate_task for one asynchronous worker or run_mission for automatic planning.',
     parameters: {
       type: 'object',
@@ -1369,11 +2066,13 @@ function delegateTasksTool(ctx, config) {
               description: { type: 'string', description: 'Short label for the task.' },
               prompt: { type: 'string', description: 'Self-contained task brief with goal, context, relevant paths, constraints, and verification.' },
               depends_on: { type: 'array', items: { type: 'string' }, description: 'Task ids that must complete successfully before this task starts.' },
-              timeout_ms: { type: 'integer', description: `Per-task timeout in ms; defaults to ${TASK_DEFAULT_TIMEOUT_MS}. Clamped to ${TASK_MIN_TIMEOUT_MS}-${TASK_MAX_TIMEOUT_MS}.` },
+              timeout_ms: { type: 'integer', description: `Per-task timeout in ms; defaults to the configured task timeout. Clamped to ${TASK_MIN_TIMEOUT_MS}-${TASK_MAX_TIMEOUT_MS}.` },
+              needs_vision: { type: 'boolean', description: 'When true, this worker may call analyze_image. Requires a configured vision model.' },
+              needs_image_gen: { type: 'boolean', description: 'When true, this worker may call generate_image. Requires a configured image API.' },
             },
           },
         },
-        concurrency: { type: 'integer', description: 'Optional number of independent tasks to run at once (1-3, default 2).' },
+        concurrency: { type: 'integer', description: `Optional number of independent tasks to run at once (1-${TASK_MAX_CONCURRENCY}; defaults to the configured concurrency).` },
       },
     },
     output: {
@@ -1384,42 +2083,67 @@ function delegateTasksTool(ctx, config) {
       const args = requireArgumentObject(raw)
       const parent = exec.agent
       if (parent === undefined) throw new Error('delegate_tasks requires a calling agent.')
-      const worker = normalizeConfig(config).roles.worker
+      const normalized = normalizeConfig(config)
+      const worker = normalized.roles.worker
+      const limits = normalized.limits
       await verifyLlmRoute(ctx, worker, 'execution', exec.signal)
-      const tasks = validateTaskGraph(args.tasks)
+      const tasks = validateTaskGraph(args.tasks, TASK_MAX_COUNT, limits.taskTimeoutMs)
+      validateTaskCapabilities(tasks, runtime)
+      const runUsage = createUsageStats()
+      await ensureToolCalling(ctx, runtime, worker, exec.signal, {
+        role: 'worker',
+        targets: [
+          { stats: runUsage, role: 'worker' },
+          ...(runtime === undefined ? [] : [{ stats: runtime.usage, role: 'worker' }]),
+        ],
+      })
       const concurrency = taskConcurrency(
         ctx,
         parent,
-        readIntegerArgument(args.concurrency, 'concurrency', TASK_DEFAULT_CONCURRENCY, 1, TASK_MAX_CONCURRENCY),
+        readIntegerArgument(args.concurrency, 'concurrency', limits.concurrency, 1, TASK_MAX_CONCURRENCY),
       )
       const resultsMap = await runTaskGraph(
         tasks,
-        (task, dependencies, signal) => runWorkerTask(ctx, parent, worker, task, dependencies, signal),
+        (task, dependencies, signal) => runWorkerTask(ctx, parent, worker, task, dependencies, signal, runtime, runUsage),
         { signal: exec.signal, concurrency },
       )
       const results = tasks.map(task => resultsMap.get(task.id))
-      return { summary: summarizeTaskResults(results), results }
+      return {
+        summary: summarizeTaskResults(results),
+        results,
+        retryableTasks: results
+          .filter(result => result.retryable === true && result.status !== 'completed')
+          .map(result => result.id),
+        usage: snapshotUsage(runUsage),
+      }
     },
   }
 }
 
-function missionPlannerSystem(maxTasks) {
+function missionPlannerSystem(maxTasks, limits, capabilities) {
   return `You are the planning stage of the "多模型分工" (Multi-model roles) feature in DeepSeek Harness.
 Break the user's goal into the smallest useful set of tasks for fresh worker subagents. Each worker has normal workspace tools (read/write files, search, run commands and tests) but does not see the user conversation.
+Available optional worker tools: vision (analyze_image) = ${capabilities?.vision === true ? 'available' : 'unavailable'}; image generation (generate_image) = ${capabilities?.image === true ? 'available' : 'unavailable'}.
 Return ONLY one JSON object with this exact shape:
-{"summary":"short plan summary","tasks":[{"id":"short-unique-id","description":"short label","prompt":"self-contained task brief","depends_on":["optional task id"],"timeout_ms":180000}]}
+{"summary":"short plan summary","tasks":[{"id":"short-unique-id","description":"short label","prompt":"self-contained task brief","depends_on":["optional task id"],"timeout_ms":${limits.taskTimeoutMs},"needs_vision":false,"needs_image_gen":false}]}
 Rules:
 - Plan 1 to ${maxTasks} tasks. Keep the plan small and concrete.
 - Set depends_on only for real data dependencies: a task that needs another task's findings must list that task id.
 - Independent read-only investigations should not depend on each other.
 - Avoid two parallel tasks editing the same files. Prefer one writer task when correctness requires serial changes.
+- Set needs_vision to true only when the task needs analyze_image and the vision tool is available. Set needs_image_gen to true only when the task needs generate_image and the image-generation tool is available.
 - Every task prompt must include goal, context, relevant paths or discovery instructions, constraints, and what to verify before reporting back.
-- Use timeout_ms only when helpful; it is optional. Workers respond with the structured output schema automatically.
+- Leave timeout_ms out unless a task needs a different timeout; the configured default is ${limits.taskTimeoutMs} ms. Workers respond with the structured output schema automatically.
 - Do not include markdown fences or any text outside the JSON object.`
 }
 
-async function createMissionPlan(ctx, route, reasoningEffort, goal, maxTasks, signal) {
-  const system = missionPlannerSystem(maxTasks)
+async function createMissionPlan(ctx, route, reasoningEffort, goal, maxTasks, signal, options = {}) {
+  const limits = options.limits ?? normalizeLimits({})
+  const capabilities = {
+    vision: options.runtime?.toolNames?.includes('analyze_image') === true,
+    image: options.runtime?.toolNames?.includes('generate_image') === true,
+  }
+  const system = missionPlannerSystem(maxTasks, limits, capabilities)
   const baseRequest = `Goal:\n${goal}\n\nCreate the task plan now. Return only the JSON object.`
   let prompt = baseRequest
   let lastError
@@ -1431,10 +2155,12 @@ async function createMissionPlan(ctx, route, reasoningEffort, goal, maxTasks, si
       system,
       messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
       signal,
-    }, signal)
+    }, signal, options.usage)
     try {
       const payload = parseJsonObject(text)
-      return validateTaskGraph(payload.tasks, maxTasks)
+      const tasks = validateTaskGraph(payload.tasks, maxTasks, limits.taskTimeoutMs)
+      validateTaskCapabilities(tasks, options.runtime)
+      return tasks
     } catch (error) {
       lastError = error
       prompt = `${baseRequest}\n\nYour previous response was invalid: ${errorMessage(error)}. Return a corrected JSON object only.`
@@ -1460,7 +2186,7 @@ function fallbackMissionAnswer(goal, results) {
   return lines.join('\n').slice(0, 12_000)
 }
 
-async function synthesizeMission(ctx, route, reasoningEffort, goal, results, signal) {
+async function synthesizeMission(ctx, route, reasoningEffort, goal, results, signal, usage) {
   const system = 'You are the final synthesis stage of the "多模型分工" (Multi-model roles) feature in DeepSeek Harness. '
     + 'Use only the task results provided. Do not invent files, tests, or findings. '
     + 'Answer the original goal clearly in the user’s language, keeping the response concise. '
@@ -1474,16 +2200,16 @@ async function synthesizeMission(ctx, route, reasoningEffort, goal, results, sig
     system,
     messages: [{ role: 'user', content: [{ type: 'text', text: `Original goal:\n${goalText}\n\nTask results:\n${resultsJson}\n\nSynthesize the final answer now.` }] }],
     signal,
-  }, signal)
+  }, signal, usage)
 }
 
-function runMissionTool(ctx, config) {
+function runMissionTool(ctx, config, runtime) {
   return {
     name: 'run_mission',
     timeoutMs: MISSION_TOOL_TIMEOUT_MS,
     description:
       'Automatically decompose a goal with the configured primary model, run the resulting task DAG with the configured execution model and thinking effort, and synthesize the results with the primary model. '
-      + 'Workers have normal workspace tools but not the vision or image role tools; use analyze_image or generate_image directly for those. '
+      + 'Workers have normal workspace tools; the planner may set needs_vision or needs_image_gen on a task to whitelist analyze_image or generate_image for that worker. '
       + 'This waits for planning, all workers, and synthesis before returning the final answer plus per-task results. Prefer delegate_tasks when you want to make the plan yourself.',
     parameters: {
       type: 'object',
@@ -1492,16 +2218,19 @@ function runMissionTool(ctx, config) {
       properties: {
         goal: { type: 'string', description: 'The user goal to plan, delegate, and summarize.' },
         max_tasks: { type: 'integer', description: 'Maximum number of tasks the planner may create (1-6, default 4).' },
-        concurrency: { type: 'integer', description: 'Optional number of independent tasks to run at once (1-3, default 2).' },
+        concurrency: { type: 'integer', description: `Optional number of independent tasks to run at once (1-${TASK_MAX_CONCURRENCY}; defaults to the configured concurrency).` },
       },
     },
     output: {
       schema: MISSION_OUTPUT_SCHEMA,
       render: (_args, value) => {
         const tail = boundedJsonText(value.results, 24_000)
+        const usage = value.usage !== undefined && value.usage !== null
+          ? `\n\nUsage: ${value.usage.totalSteps} model steps, ${value.usage.total.totalTokens} tokens total (${value.usage.roles.primary.calls} primary calls, ${value.usage.roles.worker.calls} worker calls, ${value.usage.roles.vision.calls} vision calls, ${value.usage.roles.image.calls} image calls).`
+          : ''
         return [{
           type: 'text',
-          text: `${String(value.answer ?? '')}\n\n---\nTask results:\n${tail}`.slice(0, 36_000),
+          text: `${String(value.answer ?? '')}${usage}\n\n---\nTask results:\n${tail}`.slice(0, 36_000),
         }]
       },
     },
@@ -1515,19 +2244,40 @@ function runMissionTool(ctx, config) {
       const normalized = normalizeConfig(config)
       const primary = normalized.roles.primary
       const worker = normalized.roles.worker
+      const limits = normalized.limits
       await verifyLlmRoute(ctx, primary, 'primary', exec.signal)
       await verifyLlmRoute(ctx, worker, 'execution', exec.signal)
       const maxTasks = readIntegerArgument(args.max_tasks, 'max_tasks', MISSION_DEFAULT_MAX_TASKS, 1, TASK_MAX_COUNT)
+      const runUsage = createUsageStats()
+      await ensureToolCalling(ctx, runtime, worker, exec.signal, {
+        role: 'worker',
+        targets: [
+          { stats: runUsage, role: 'worker' },
+          ...(runtime === undefined ? [] : [{ stats: runtime.usage, role: 'worker' }]),
+        ],
+      })
       const concurrency = taskConcurrency(
         ctx,
         parent,
-        readIntegerArgument(args.concurrency, 'concurrency', TASK_DEFAULT_CONCURRENCY, 1, TASK_MAX_CONCURRENCY),
+        readIntegerArgument(args.concurrency, 'concurrency', limits.concurrency, 1, TASK_MAX_CONCURRENCY),
+        limits.concurrency,
       )
       const primaryEffort = selectedPrimaryReasoningEffort(parent)
-      const tasks = await createMissionPlan(ctx, primary, primaryEffort, goal, maxTasks, exec.signal)
+      const primaryUsage = {
+        role: 'primary',
+        targets: [
+          { stats: runUsage, role: 'primary' },
+          ...(runtime === undefined ? [] : [{ stats: runtime.usage, role: 'primary' }]),
+        ],
+      }
+      const tasks = await createMissionPlan(ctx, primary, primaryEffort, goal, maxTasks, exec.signal, {
+        limits,
+        usage: primaryUsage,
+        runtime,
+      })
       const resultsMap = await runTaskGraph(
         tasks,
-        (task, dependencies, signal) => runWorkerTask(ctx, parent, worker, task, dependencies, signal),
+        (task, dependencies, signal) => runWorkerTask(ctx, parent, worker, task, dependencies, signal, runtime, runUsage),
         { signal: exec.signal, concurrency },
       )
       const results = tasks.map(task => resultsMap.get(task.id))
@@ -1536,13 +2286,13 @@ function runMissionTool(ctx, config) {
         : results.some(result => result.status === 'completed') ? 'partial' : 'failed'
       let answer
       try {
-        answer = await synthesizeMission(ctx, primary, primaryEffort, goal, results, exec.signal)
+        answer = await synthesizeMission(ctx, primary, primaryEffort, goal, results, exec.signal, primaryUsage)
       } catch (error) {
         if (exec.signal.aborted) throw abortReason(exec.signal)
         answer = `${fallbackMissionAnswer(goal, results)}\n\nFinal synthesis failed: ${errorMessage(error)}`
       }
       if (!answer.trim()) answer = fallbackMissionAnswer(goal, results)
-      return { status, answer: answer.slice(0, 16_000), results }
+      return { status, answer: answer.slice(0, 16_000), results, usage: snapshotUsage(runUsage) }
     },
   }
 }
@@ -1560,7 +2310,7 @@ function isVirtualModelSelection(selection) {
     && selection.provider === VIRTUAL_PROVIDER && selection.model === VIRTUAL_MODEL
 }
 
-function createVirtualAdapter(ctx, config) {
+function createVirtualAdapter(ctx, config, runtime) {
   const getPrimary = () => {
     const primary = normalizeConfig(config).roles.primary
     if (!primary.provider || !primary.model || primary.provider === VIRTUAL_PROVIDER) return undefined
@@ -1677,11 +2427,23 @@ function createVirtualAdapter(ctx, config) {
         }
         return
       }
-      yield* ctx.llm.stream({
-        ...options,
-        provider: primary.provider,
-        model: primary.model,
-      })
+      let usageBlock
+      try {
+        for await (const chunk of ctx.llm.stream({
+          ...options,
+          provider: primary.provider,
+          model: primary.model,
+        })) {
+          if (chunk?.type === 'usage') usageBlock = chunk.usage
+          yield chunk
+        }
+      } finally {
+        recordStreamCallUsage(
+          runtime === undefined ? undefined : { stats: runtime.usage, role: 'primary' },
+          { provider: primary.provider, model: primary.model },
+          usageBlock,
+        )
+      }
     },
   }
   return adapter
@@ -1695,22 +2457,37 @@ function createVirtualAdapter(ctx, config) {
  * @param config - Role assignments and image-provider metadata from this row's config.
  */
 export function apply(ctx, config) {
-  const analysisCache = new Map()
+  const runtime = {
+    usage: createUsageStats(),
+    probeCache: new Map(),
+    analysisCaches: new Map(),
+    agentUsageSinks: new Map(),
+    workerAllowances: new Map(),
+    pendingWorkerStarts: [],
+    startLock: Promise.resolve(),
+    resumeCandidates: new Set(),
+    dismissedResume: new Set(),
+    startedChildren: new Set(),
+    deferredUsageChildren: new Set(),
+    countedChildren: new Set(),
+    toolNames: [],
+  }
   const roles = normalizeConfig(config).roles
   const definitions = []
   if (roles.worker.provider && roles.worker.model) {
-    definitions.push(delegateTaskTool(ctx, config))
-    definitions.push(delegateTasksTool(ctx, config))
-    definitions.push(runMissionTool(ctx, config))
+    definitions.push(delegateTaskTool(ctx, config, runtime))
+    definitions.push(delegateTasksTool(ctx, config, runtime))
+    definitions.push(runMissionTool(ctx, config, runtime))
   }
   if (roles.vision.provider && roles.vision.model) {
-    definitions.push(analyzeImageTool(ctx, config, analysisCache))
+    definitions.push(analyzeImageTool(ctx, config, runtime))
   }
   if (roles.image.providerId && roles.image.model) {
-    definitions.push(generateImageTool(ctx, config))
+    definitions.push(generateImageTool(ctx, config, runtime))
   }
   const toolNames = definitions.map(definition => definition.name)
-  const adapter = createVirtualAdapter(ctx, config)
+  runtime.toolNames = [...toolNames]
+  const adapter = createVirtualAdapter(ctx, config, runtime)
   const restrictions = new Map()
   const defaultModel = ctx.get('agentDefaultModel')
   let lastSafeDefault
@@ -1777,13 +2554,15 @@ export function apply(ctx, config) {
     const disposeAdapter = ctx.llm.registerAdapter([VIRTUAL_PROVIDER], adapter)
     const disposeGuard = toolNames.length === 0 ? () => {} : ctx.tools.guard(execution => {
       if (!toolNames.includes(execution.name)) return undefined
+      const allowed = runtime.workerAllowances.get(execution.agent?.id)
+      if (allowed?.has(execution.name)) return undefined
       if (isVirtualModelSelection(currentModelSelection(execution.agent))) return undefined
       return `This tool is available only when this chat uses the "${VIRTUAL_MODEL_NAME}" model. Select it in the model picker first.`
     })
     const disposeRoute = ctx.webServer.register({
       kind: 'prefix',
       path: API_PREFIX,
-      handler: (req, res) => handleApi(ctx, config, req, res),
+      handler: (req, res) => handleApi(ctx, config, runtime, req, res),
     })
     return () => {
       for (const dispose of disposers.reverse()) {
@@ -1808,22 +2587,81 @@ export function apply(ctx, config) {
       }
     }
     restrictions.clear()
+    runtime.workerAllowances.clear()
+    runtime.agentUsageSinks.clear()
+    runtime.pendingWorkerStarts.length = 0
+    runtime.startedChildren.clear()
+    runtime.deferredUsageChildren.clear()
+    runtime.countedChildren.clear()
   })
 
   for (const agent of ctx.agents.list()) {
     setToolsEnabled(agent, isVirtualModelSelection(currentModelSelection(agent)))
   }
-  ctx.on('agent/created', ({ agent }) => {
-    setToolsEnabled(agent, isVirtualModelSelection(currentModelSelection(agent)))
+  ctx.on('agent/created', ({ agent, source }) => {
+    const parentSession = agent?.session?.header?.parentSession
+    const selection = currentModelSelection(agent)
+    const pendingIndex = parentSession === undefined
+      ? -1
+      : runtime.pendingWorkerStarts.findIndex(pending =>
+        pending.parentId === parentSession
+        && pending.provider === (selection?.provider ?? '')
+        && pending.model === (selection?.model ?? ''))
+    if (pendingIndex >= 0) {
+      const [pending] = runtime.pendingWorkerStarts.splice(pendingIndex, 1)
+      runtime.workerAllowances.set(agent.id, new Set(pending.tools))
+      if (pending.usageSink !== undefined) runtime.agentUsageSinks.set(agent.id, pending.usageSink)
+      const denied = toolNames.filter(name => !pending.tools.includes(name))
+      if (denied.length > 0) {
+        try {
+          const dispose = agent.ctx.effect(() => agent.ctx.tools.restrict({ deny: denied }))
+          restrictions.set(agent.id, dispose)
+        } catch (error) {
+          ctx.logger?.warn?.(`[model-roles] Could not restrict worker tools for Session ${agent.id}: ${errorMessage(error)}`)
+        }
+      }
+    } else {
+      setToolsEnabled(agent, isVirtualModelSelection(selection))
+    }
+    if (source === 'resume' && parentSession === undefined) runtime.resumeCandidates.add(agent.id)
   })
   ctx.on('agent/disposed', ({ agent }) => {
     restrictions.delete(agent.id)
+    runtime.workerAllowances.delete(agent.id)
+    runtime.agentUsageSinks.delete(agent.id)
+    runtime.resumeCandidates.delete(agent.id)
+    runtime.dismissedResume.delete(agent.id)
+    runtime.startedChildren.delete(agent.id)
+    runtime.deferredUsageChildren.delete(agent.id)
+    runtime.countedChildren.delete(agent.id)
+  })
+  ctx.on('session/disposed', session => {
+    runtime.analysisCaches.delete(String(session.id))
+  })
+  ctx.on('subagent/end', info => {
+    const childId = info?.id
+    if (childId === undefined || !runtime.startedChildren.has(childId)) return
+    runtime.startedChildren.delete(childId)
+    if (runtime.deferredUsageChildren.has(childId) || runtime.countedChildren.has(childId)) return
+    try {
+      const session = ctx.get?.('sessions')?.get?.(childId) ?? ctx.agents?.get?.(childId)?.session
+      if (session !== undefined) {
+        recordSessionUsage(runtime.usage, session)
+        runtime.countedChildren.add(childId)
+      }
+    } catch {
+      // Usage accounting is best-effort; worker execution is unaffected.
+    }
   })
   ctx.on('session/event', (session, event) => {
     if (event?.type !== 'model/selection') return
     const selection = event.data
     const agent = ctx.agents.get(session.id)
     if (agent !== undefined) setToolsEnabled(agent, isVirtualModelSelection(selection))
+    if (isVirtualModelSelection(selection)) {
+      runtime.resumeCandidates.delete(session.id)
+      runtime.dismissedResume.delete(session.id)
+    }
     if (defaultModel === undefined) return
     if (!isVirtualModelSelection(selection)) {
       rememberSafeDefault(selection)
@@ -1848,4 +2686,12 @@ export const __testing = {
   validateTaskGraph,
   createMissionPlan,
   collectStreamText,
+  ensureToolCalling,
+  classifyFailure,
+  normalizeLimits,
+  createUsageStats,
+  addUsage,
+  snapshotUsage,
+  recordSessionUsage,
+  sessionModelHistory,
 }

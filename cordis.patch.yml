@@ -16,3 +16,6 @@
             providerId: ''
             model: ''
         imageProviders: []
+        limits:
+          concurrency: 2
+          taskTimeoutMs: 180000

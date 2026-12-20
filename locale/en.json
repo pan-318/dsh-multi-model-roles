@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Model roles",
-    "description": "Adds an optional Multi-model roles model to the model picker. Select it to use a primary model with optional execution, vision, and image-generation roles, per-role thinking effort, DAG task batches, and automatic mission planning and synthesis. Unset roles stay disabled; normal chats can keep using one model.",
+    "description": "Adds an optional Multi-model roles model to the model picker. Select it to use a primary model with optional execution, vision, and image-generation roles, per-role thinking effort, tool-calling probes, DAG task batches, automatic mission planning and synthesis, token usage summaries, and session-scoped vision caching. Unset roles stay disabled; normal chats can keep using one model.",
     "detail": "docs/DETAIL.md"
   }
 }

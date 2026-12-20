@@ -2,7 +2,7 @@
 
 当前发布状态：
 
-- npm 包：`dsh-multi-model-roles@0.8.0`
+- npm 包：`dsh-multi-model-roles@0.9.1`
 - GitHub：<https://github.com/pan-318/dsh-multi-model-roles>
 - 许可证：MIT
 - 当前 DSH profile 使用 npm 版 `dsh-multi-model-roles`

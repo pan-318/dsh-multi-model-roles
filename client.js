@@ -19,13 +19,40 @@ window.__ModuleLoader__.load({
         refreshing: 'Refreshing…',
         removing: 'Removing…',
         testingConnection: 'Testing…',
-        unsavedRoles: 'Unsaved role changes',
-        saveRoles: 'Save role assignments',
-        savedRoles: 'Role assignments saved.',
+        unsavedRoles: 'Unsaved changes',
+        saveRoles: 'Save role and task settings',
+        savedRoles: 'Role and task settings saved.',
+        workerToolUnsupported: 'DSH model metadata says this model does not support tool calling. Choose another execution model.',
+        limitsTitle: 'Task orchestration',
+        limitsHelp: 'Defaults for batch and mission delegation. A tool call may override concurrency, and a task may override its timeout.',
+        concurrencyLabel: 'Parallel tasks',
+        concurrencyHelp: 'Number of independent worker tasks that may run at once (1-6).',
+        timeoutLabel: 'Task timeout (seconds)',
+        timeoutHelp: 'Default timeout for each worker task (10-1800 seconds).',
+        usageTitle: 'Usage in this DSH process',
+        usageHelp: 'Calls and tokens recorded by this plugin since DSH started. Token counts use provider-reported usage when available; image APIs report calls only.',
+        usagePrimary: 'Primary planning / synthesis',
+        usageWorker: 'Execution workers',
+        usageVision: 'Vision',
+        usageImage: 'Image generation',
+        usageCalls: '{calls} calls',
+        usageTokens: '{tokens} tokens',
+        usageTotals: 'Total: {calls} calls, {tokens} tokens',
+        dockNoPrimary: 'Multi-model roles is selected, but no primary model is configured. Choose one to start using this mode.',
+        dockGoSettings: 'Set primary model',
+        dockPrimaryPlaceholder: 'Choose a primary model',
+        dockSavePrimary: 'Save primary model',
+        dockPrimarySaved: 'Primary model saved.',
+        dockResumePrompt: 'This session previously used Multi-model roles. Restore it?',
+        dockResume: 'Restore',
+        dockDismiss: 'Not now',
+        dockCancel: 'Cancel',
+        dockLoading: 'Checking multi-model roles...',
+        testCostNote: 'Sends a real request and may cost a small amount.',
         primaryLabel: 'Primary model',
         primaryHelp: 'Used for planning and acceptance when this chat selects Multi-model roles in the model picker. A primary model is required.',
         workerLabel: 'Execution model',
-        workerHelp: 'Used by delegate_task when selected. Leave unset to disable delegation and let the primary model do the work directly. Choose an economical model that supports tool calling; the plugin does not test that capability.',
+        workerHelp: 'Used by delegate_task, delegate_tasks, and run_mission when selected. Leave unset to disable delegation. Choose an economical model that supports tool calling; the plugin probes this ability once before the first delegation and reports unsupported models.',
         visionLabel: 'Vision model',
         visionHelp: 'Used by analyze_image when selected. Any configured model can be chosen; if the model does not support image input, the call will fail. Leave unset to disable analyze_image.',
         imageLabel: 'Image model',
@@ -91,6 +118,8 @@ window.__ModuleLoader__.load({
         errModelTooLong: 'The model name is too long.',
         errUnsupportedType: 'The selected image API type is not supported.',
         errUnsupportedReasoning: 'The selected thinking effort is not supported by this model. Choose another effort.',
+        errUnsupportedToolCalling: 'The selected execution model does not support tool calling. Choose another model.',
+        errInvalidLimits: 'Enter a whole number for concurrency (1-6) and timeout (10-1800 seconds).',
         errInvalidAuthHeader: 'The auth header name is invalid. Use a header name such as Authorization or X-API-Key.',
         errInvalidAuthPrefix: 'The key prefix must be at most 40 characters and contain no line breaks.',
         errInvalidKey: 'The API key contains invalid characters.',
@@ -121,13 +150,40 @@ window.__ModuleLoader__.load({
         refreshing: '正在刷新…',
         removing: '正在移除…',
         testingConnection: '测试中…',
-        unsavedRoles: '角色选择尚未保存',
-        saveRoles: '保存角色分配',
-        savedRoles: '角色分配已保存。',
+        unsavedRoles: '有未保存的更改',
+        saveRoles: '保存角色与任务设置',
+        savedRoles: '角色与任务设置已保存。',
+        workerToolUnsupported: 'DSH 模型元数据声明该模型不支持工具调用，请更换执行模型。',
+        limitsTitle: '任务编排',
+        limitsHelp: '批量委派和任务模式的默认值；工具调用可覆盖并发数，单个任务可覆盖超时。',
+        concurrencyLabel: '并行任务数',
+        concurrencyHelp: '同时运行的无依赖任务数（1-6）。',
+        timeoutLabel: '单任务超时（秒）',
+        timeoutHelp: '每个执行子任务的默认超时（10-1800 秒）。',
+        usageTitle: '本次 DSH 进程的用量',
+        usageHelp: '插件自 DSH 启动以来累计的调用次数和 Token；Token 来自服务商用量，生图接口只统计调用次数。',
+        usagePrimary: '主力规划 / 汇总',
+        usageWorker: '执行子代理',
+        usageVision: '识图',
+        usageImage: '生图',
+        usageCalls: '{calls} 次调用',
+        usageTokens: '{tokens} Token',
+        usageTotals: '合计：{calls} 次调用，{tokens} Token',
+        dockNoPrimary: '当前已选择「多模型分工」，但还没有配置主力模型。选择主力模型后即可使用此模式。',
+        dockGoSettings: '去设置主力模型',
+        dockPrimaryPlaceholder: '选择主力模型',
+        dockSavePrimary: '保存主力模型',
+        dockPrimarySaved: '主力模型已保存。',
+        dockResumePrompt: '该会话此前使用多模型分工，是否恢复？',
+        dockResume: '恢复',
+        dockDismiss: '暂不',
+        dockCancel: '取消',
+        dockLoading: '正在检查多模型分工…',
+        testCostNote: '将发送真实请求，可能产生少量费用。',
         primaryLabel: '主力模型',
         primaryHelp: '当对话在模型列表中选择「多模型分工」时，用这个模型规划和验收。必须选择主力模型。',
         workerLabel: '执行模型',
-        workerHelp: '选择后供 delegate_task 使用；不选择则不启用委托工具，由主力模型直接处理。建议选择支持工具调用的经济型模型；插件不检测这一能力。',
+        workerHelp: '选择后供 delegate_task、delegate_tasks 和 run_mission 使用；不选择则不启用委托工具。建议选择支持工具调用的经济型模型；插件会在首次委派前探测一次工具调用能力，不支持时会明确提示。',
         visionLabel: '识图模型',
         visionHelp: '选择后供 analyze_image 使用，可选择任意已配置模型；如果所选模型不支持识图，调用时会失败。不选择则不启用识图工具。',
         imageLabel: '生图模型',
@@ -193,6 +249,8 @@ window.__ModuleLoader__.load({
         errModelTooLong: '模型名过长。',
         errUnsupportedType: '所选生图接口类型不受支持。',
         errUnsupportedReasoning: '所选思考强度不被该模型支持，请重新选择。',
+        errUnsupportedToolCalling: '所选执行模型不支持工具调用，请更换模型。',
+        errInvalidLimits: '并发数（1-6）和超时（10-1800 秒）必须为整数。',
         errInvalidAuthHeader: '认证请求头名称无效，请填写 Authorization、X-API-Key 等请求头名称。',
         errInvalidAuthPrefix: 'Key 前缀最多 40 个字符，且不能包含换行。',
         errInvalidKey: 'API Key 包含无效字符。',
@@ -224,6 +282,9 @@ window.__ModuleLoader__.load({
       model_too_long: 'errModelTooLong',
       unsupported_image_type: 'errUnsupportedType',
       unsupported_reasoning_effort: 'errUnsupportedReasoning',
+      unsupported_tool_calling: 'errUnsupportedToolCalling',
+      tool_calling_unsupported: 'errUnsupportedToolCalling',
+      invalid_limits: 'errInvalidLimits',
       invalid_auth_header: 'errInvalidAuthHeader',
       invalid_auth_prefix: 'errInvalidAuthPrefix',
       invalid_api_key: 'errInvalidKey',
@@ -501,6 +562,57 @@ window.__ModuleLoader__.load({
       .dsh-mr-field {
         min-width: 0;
       }
+      .dsh-mr-usage {
+        display: grid;
+        gap: 6px;
+        margin-top: 12px;
+      }
+      .dsh-mr-usage-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+        color: var(--dsw-alias-label-primary);
+        font-size: 12.5px;
+      }
+      .dsh-mr-usage-total {
+        margin-top: 2px;
+        padding-top: 6px;
+        border-top: 1px solid var(--dsw-alias-border-l1);
+        color: var(--dsw-alias-label-secondary);
+      }
+      .dsh-mr-dock {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px 12px;
+        margin-bottom: 8px;
+        padding: 10px 12px;
+        border: 1px solid var(--dsw-alias-border-l1);
+        border-radius: 10px;
+        background: var(--dsw-alias-bg-layer-2);
+        color: var(--dsw-alias-label-primary);
+        font-size: 13px;
+        line-height: 1.5;
+      }
+      .dsh-mr-dock--warn {
+        border-color: var(--dsw-alias-state-warn-primary);
+      }
+      .dsh-mr-dock-text {
+        flex: 1 1 260px;
+        min-width: 0;
+      }
+      .dsh-mr-dock-row {
+        display: flex;
+        flex-basis: 100%;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .dsh-mr-dock-row .dsh-mr-select {
+        flex: 1 1 240px;
+      }
       @media (max-width: 680px) {
         .dsh-mr-head {
           flex-direction: column;
@@ -583,10 +695,207 @@ window.__ModuleLoader__.load({
       return t(type === 'custom-images' ? 'typeCustom' : 'typeOpenAi')
     }
 
+    function formatNumber(value) {
+      const number = Number(value)
+      return Number.isFinite(number) ? number.toLocaleString() : '0'
+    }
+
+    function DockPanel(props) {
+      const t = props.t
+      const sessionId = props.sessionId ?? props.session?.sessionId
+      const selection = typeof props.useProjection === 'function'
+        ? props.useProjection('modelSelection')
+        : undefined
+      const current = selection?.pending ?? selection?.lastUsed ?? null
+      const currentKey = current === null
+        ? ''
+        : `${current.provider}\u0000${current.model}\u0000${current.reasoningEffort ?? ''}`
+      const [state, setState] = React.useState(null)
+      const [expanded, setExpanded] = React.useState(false)
+      const [catalog, setCatalog] = React.useState(null)
+      const [roles, setRoles] = React.useState(null)
+      const [selectedPrimary, setSelectedPrimary] = React.useState('')
+      const [busy, setBusy] = React.useState('')
+      const [error, setError] = React.useState('')
+      const [notice, setNotice] = React.useState('')
+
+      const loadState = React.useCallback(async () => {
+        if (!sessionId) return
+        try {
+          const next = await requestJson(`/session-state?sessionId=${encodeURIComponent(sessionId)}`)
+          setState(next)
+        } catch {
+          setState(null)
+        }
+      }, [sessionId])
+
+      React.useEffect(() => {
+        void loadState()
+      }, [loadState, currentKey])
+
+      React.useEffect(() => {
+        const onChanged = () => { void loadState() }
+        window.addEventListener('dsh-model-roles:state-changed', onChanged)
+        return () => window.removeEventListener('dsh-model-roles:state-changed', onChanged)
+      }, [loadState])
+
+      if (!sessionId || props.session?.subagent != null) return null
+      const isVirtual = current !== null
+        ? current.provider === 'model-roles' && current.model === 'multi'
+        : state?.isVirtual === true
+      const showNoPrimary = isVirtual && state !== null && state.primaryConfigured === false
+      const showResume = !isVirtual && state !== null && state.resumePrompt === true
+      if (!showNoPrimary && !showResume) return null
+
+      async function openPrimaryPicker() {
+        setExpanded(true)
+        setError('')
+        setNotice('')
+        try {
+          const next = await requestJson('/state')
+          setCatalog(next.catalog ?? { groups: [] })
+          setRoles(next.roles)
+          setSelectedPrimary('')
+        } catch (err) {
+          setError(errorText(t, err))
+        }
+      }
+
+      async function savePrimary() {
+        if (selectedPrimary === '' || busy !== '') return
+        setBusy('primary')
+        setError('')
+        setNotice('')
+        try {
+          let currentRoles = roles
+          if (currentRoles === null) {
+            const next = await requestJson('/state')
+            currentRoles = next.roles
+            setRoles(currentRoles)
+          }
+          const parts = JSON.parse(selectedPrimary)
+          const nextRoles = {
+            ...currentRoles,
+            primary: { provider: String(parts[0] ?? ''), model: String(parts[1] ?? '') },
+          }
+          await requestJson('/roles', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ roles: nextRoles }),
+          })
+          setNotice(t('dockPrimarySaved'))
+          setExpanded(false)
+          try {
+            window.dispatchEvent(new CustomEvent('dsh-model-roles:state-changed'))
+          } catch {
+            // The settings panel is optional.
+          }
+          await loadState()
+        } catch (err) {
+          setError(errorText(t, err))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function dismissResume() {
+        if (!sessionId) return
+        try {
+          await requestJson('/session-state/dismiss', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId }),
+          })
+        } catch {
+          // A missed dismissal only means the hint may return after a refresh.
+        }
+        setState(previous => previous === null ? previous : { ...previous, resumePrompt: false })
+      }
+
+      async function restore() {
+        if (busy !== '') return
+        setBusy('restore')
+        setError('')
+        try {
+          if (typeof props.selectVirtualModel !== 'function') {
+            throw new Error('Model selection service is unavailable.')
+          }
+          const result = await props.selectVirtualModel(sessionId)
+          if (result !== undefined && result !== null && result.ok === false) {
+            throw new Error(result.error?.message ?? 'Could not select Multi-model roles.')
+          }
+          await dismissResume()
+        } catch (err) {
+          setError(errorText(t, err))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const groups = catalog?.groups ?? []
+      const primaryButton = 'dsh-mr-button dsh-mr-button--primary'
+      return h('div', {
+        className: `dsh-mr-dock${showNoPrimary ? ' dsh-mr-dock--warn' : ''}`,
+        role: 'region',
+        'aria-label': t('title'),
+      },
+      h('style', null, STYLE),
+      h('div', { className: 'dsh-mr-dock-text' }, showNoPrimary ? t('dockNoPrimary') : t('dockResumePrompt')),
+      h('div', { className: 'dsh-mr-actions' },
+        showNoPrimary
+          ? h('button', {
+            className: primaryButton,
+            type: 'button',
+            disabled: busy !== '',
+            onClick: expanded
+              ? () => { setExpanded(false); setError(''); setNotice('') }
+              : openPrimaryPicker,
+          }, expanded ? t('dockCancel') : t('dockGoSettings'))
+          : [
+            h('button', {
+              key: 'restore',
+              className: primaryButton,
+              type: 'button',
+              disabled: busy !== '',
+              onClick: restore,
+            }, busy === 'restore' ? t('saving') : t('dockResume')),
+            h('button', {
+              key: 'dismiss',
+              className: 'dsh-mr-button',
+              type: 'button',
+              disabled: busy !== '',
+              onClick: dismissResume,
+            }, t('dockDismiss')),
+          ]),
+      showNoPrimary && expanded ? h('div', { className: 'dsh-mr-dock-row' },
+        h('select', {
+          className: 'dsh-mr-select',
+          value: selectedPrimary,
+          disabled: busy !== '',
+          'aria-label': t('dockPrimaryPlaceholder'),
+          onChange: event => setSelectedPrimary(event.target.value),
+        },
+        h('option', { value: '' }, t('dockPrimaryPlaceholder')),
+        ...groups.map(group => h('optgroup', { key: group.id, label: group.name },
+          ...group.models.map(model => h('option', {
+            key: `${group.id}\u0000${model.id}`,
+            value: JSON.stringify([group.id, model.id]),
+          }, dotLabel(model.name, model.id)))))),
+        h('button', {
+          className: primaryButton,
+          type: 'button',
+          disabled: busy !== '' || selectedPrimary === '',
+          onClick: savePrimary,
+        }, busy === 'primary' ? t('saving') : t('dockSavePrimary'))) : null,
+      error ? h('div', { className: 'dsh-mr-warn', role: 'alert' }, error) : null,
+      notice ? h('div', { className: 'dsh-mr-help' }, notice) : null)
+    }
+
     function SettingsPanel(props) {
       const t = props.t
       const [data, setData] = React.useState(null)
       const [roles, setRoles] = React.useState(null)
+      const [limits, setLimits] = React.useState(null)
       const [loading, setLoading] = React.useState(true)
       const [loadError, setLoadError] = React.useState('')
       const [busy, setBusy] = React.useState('')
@@ -620,6 +929,12 @@ window.__ModuleLoader__.load({
                 : { providerId: '', model: '' }
             }
             return merged
+          })
+          setLimits(previous => {
+            if (previous === null || resetRoles) {
+              return next.limits ?? { concurrency: 2, taskTimeoutMs: 180000 }
+            }
+            return previous
           })
           setLoadError('')
           return next
@@ -668,13 +983,24 @@ window.__ModuleLoader__.load({
         setBusy('roles')
         setNotice(null)
         try {
+          const concurrency = Number(limits?.concurrency)
+          const taskTimeoutMs = Number(limits?.taskTimeoutMs)
+          if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 6
+            || !Number.isInteger(taskTimeoutMs) || taskTimeoutMs < 10000 || taskTimeoutMs > 1800000) {
+            throw Object.assign(new Error('Invalid task limits.'), { code: 'invalid_limits' })
+          }
           await requestJson('/roles', {
             method: 'PUT',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ roles }),
+            body: JSON.stringify({ roles, limits: { concurrency, taskTimeoutMs } }),
           })
           const next = await refresh(true, true)
           if (next) setNotice({ kind: 'success', text: t('savedRoles') })
+          try {
+            window.dispatchEvent(new CustomEvent('dsh-model-roles:state-changed'))
+          } catch {
+            // The dock banner is optional; a missing window event target is harmless.
+          }
         } catch (error) {
           setNotice({ kind: 'error', text: errorText(t, error) })
         } finally {
@@ -790,6 +1116,7 @@ window.__ModuleLoader__.load({
           setTestResult({ id: provider.id, ok: false, text: t('testFailed').replace('{message}', message) })
         } finally {
           setBusy('')
+          await refresh(true, false)
         }
       }
 
@@ -832,6 +1159,9 @@ window.__ModuleLoader__.load({
             }
           }
         }
+        const toolWarning = role === 'worker' && selectedModel?.toolCalling === false
+          ? h('p', { className: 'dsh-mr-warn' }, t('workerToolUnsupported'))
+          : null
         return h('div', { className: 'dsh-mr-card' },
           h('label', { className: 'dsh-mr-label', htmlFor: id }, label),
           h('select', {
@@ -849,7 +1179,8 @@ window.__ModuleLoader__.load({
               value: JSON.stringify([group.id, model.id]),
             }, dotLabel(model.name, model.id)))))),
           h('p', { className: 'dsh-mr-help' }, help),
-          effortControl)
+          effortControl,
+          toolWarning)
       }
 
       function renderImageSelect() {
@@ -894,6 +1225,9 @@ window.__ModuleLoader__.load({
       const visionGroups = data.visionGroups ?? []
       const removeBusy = busy.startsWith('remove:')
       const rolesDirty = roles !== null && JSON.stringify(roles) !== JSON.stringify(data.roles)
+      const limitsDirty = limits !== null
+        && JSON.stringify(limits) !== JSON.stringify(data.limits ?? { concurrency: 2, taskTimeoutMs: 180000 })
+      const dirty = rolesDirty || limitsDirty
 
       return h('section', { className: 'dsh-mr-root', 'aria-labelledby': 'dsh-mr-heading' },
         h('style', null, STYLE),
@@ -927,7 +1261,55 @@ window.__ModuleLoader__.load({
             disabled: busy !== '',
             onClick: manualRefresh,
           }, busy === 'refresh' ? t('refreshing') : t('refresh')),
-          rolesDirty ? h('span', { className: 'dsh-mr-dirty' }, t('unsavedRoles')) : null),
+          dirty ? h('span', { className: 'dsh-mr-dirty' }, t('unsavedRoles')) : null),
+        h('div', { className: 'dsh-mr-section' },
+          h('h3', { className: 'dsh-mr-section-title' }, t('limitsTitle')),
+          h('p', { className: 'dsh-mr-section-help' }, t('limitsHelp')),
+          h('div', { className: 'dsh-mr-form-grid' },
+            h('div', { className: 'dsh-mr-field' },
+              h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-limit-concurrency' }, t('concurrencyLabel')),
+              h('input', {
+                id: 'dsh-mr-limit-concurrency',
+                className: 'dsh-mr-input',
+                type: 'number',
+                min: 1,
+                max: 6,
+                step: 1,
+                value: limits === null ? '' : String(limits.concurrency),
+                disabled: busy !== '',
+                onChange: event => setLimits(previous => ({
+                  ...(previous ?? { concurrency: 2, taskTimeoutMs: 180000 }),
+                  concurrency: Number(event.target.value),
+                })),
+              }),
+              h('p', { className: 'dsh-mr-help' }, t('concurrencyHelp'))),
+            h('div', { className: 'dsh-mr-field' },
+              h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-limit-timeout' }, t('timeoutLabel')),
+              h('input', {
+                id: 'dsh-mr-limit-timeout',
+                className: 'dsh-mr-input',
+                type: 'number',
+                min: 10,
+                max: 1800,
+                step: 1,
+                value: limits === null ? '' : String(Math.round(limits.taskTimeoutMs / 1000)),
+                disabled: busy !== '',
+                onChange: event => setLimits(previous => ({
+                  ...(previous ?? { concurrency: 2, taskTimeoutMs: 180000 }),
+                  taskTimeoutMs: Math.round(Number(event.target.value) * 1000),
+                })),
+              }),
+              h('p', { className: 'dsh-mr-help' }, t('timeoutHelp')))),
+          h('h3', { className: 'dsh-mr-section-title', style: { marginTop: '16px' } }, t('usageTitle')),
+          h('p', { className: 'dsh-mr-section-help' }, t('usageHelp')),
+          h('div', { className: 'dsh-mr-usage' },
+            ...['primary', 'worker', 'vision', 'image'].map(role => h('div', { className: 'dsh-mr-usage-row', key: role },
+              h('span', null, t(role === 'primary' ? 'usagePrimary' : role === 'worker' ? 'usageWorker' : role === 'vision' ? 'usageVision' : 'usageImage')),
+              h('span', null, `${t('usageCalls').replace('{calls}', String(data.usage?.[role]?.calls ?? 0))} · ${t('usageTokens').replace('{tokens}', formatNumber(data.usage?.[role]?.totalTokens ?? 0))}`))),
+            h('div', { className: 'dsh-mr-usage-row dsh-mr-usage-total' },
+              h('span', null, t('usageTotals')
+                .replace('{calls}', String(data.usage?.total?.calls ?? 0))
+                .replace('{tokens}', formatNumber(data.usage?.total?.totalTokens ?? 0)))))),
         h('div', { className: 'dsh-mr-section' },
           h('h3', { className: 'dsh-mr-section-title' }, t('imageApisTitle')),
           h('p', { className: 'dsh-mr-section-help' }, t('imageApisHelp')),
@@ -960,6 +1342,7 @@ window.__ModuleLoader__.load({
                   onClick: () => testProvider(provider),
                   'aria-label': `${t('testConnection')} ${provider.label} (${provider.model})`,
                 }, busy === `test:${provider.id}` ? t('testingConnection') : t('testConnection')),
+                h('span', { className: 'dsh-mr-muted' }, t('testCostNote')),
                 h('button', {
                   className: 'dsh-mr-button',
                   type: 'button',
@@ -1103,10 +1486,29 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'sessions'],
       apply(ctx) {
         const t = ctx.locale.bind(NS)
         ctx.effect(() => ctx.locale.register(NS, STRINGS))
+        const selectVirtualModel = async sessionId => {
+          const binding = ctx.sessions?.binding?.(sessionId)
+          if (binding?.ctx?.remote?.session?.selectModel !== undefined) {
+            return binding.ctx.remote.session.selectModel({
+              sessionId,
+              provider: 'model-roles',
+              model: 'multi',
+            })
+          }
+          const service = ctx.get('modelDirectories')
+          if (service !== undefined && typeof service.directoryFor === 'function') {
+            return service.directoryFor(sessionId).select({ provider: 'model-roles', model: 'multi' })
+          }
+          const remote = ctx.get('remote')
+          if (remote?.session?.selectModel !== undefined) {
+            return remote.session.selectModel({ sessionId, provider: 'model-roles', model: 'multi' })
+          }
+          throw new Error('Model selection service is unavailable. Choose Multi-model roles from the model picker manually.')
+        }
         ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
           name: 'settings.models.footer',
           id: 'model-roles',
@@ -1115,6 +1517,14 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({ t }),
         }, SettingsPanel))
+        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock',
+          id: 'model-roles',
+          order: 15,
+          label: () => t('title'),
+          locale: NS,
+          inject: () => ({ t, selectVirtualModel }),
+        }, DockPanel))
       },
     }
   },
