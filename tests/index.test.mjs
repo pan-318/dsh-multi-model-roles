@@ -9,6 +9,7 @@ import test from 'node:test'
 import {
   __testing,
   apply,
+  COMFYUI_IMAGE_API_TYPE,
   CUSTOM_IMAGE_API_TYPE,
   detectImageMediaType,
   imageGenerationEndpoint,
@@ -256,6 +257,7 @@ function createHarness(config, overrides = {}) {
     },
   }
   if (overrides.storage !== undefined) services.storage = overrides.storage
+  if (overrides.storageDomain !== undefined) services.storageDomain = overrides.storageDomain
   if (overrides.sessions !== undefined) services.sessions = overrides.sessions
   services.agentDefaultModel = {
     currentSelection() {
@@ -296,6 +298,23 @@ async function callRoute(route, method, pathname, body) {
 
 function signal() {
   return new AbortController().signal
+}
+
+async function listen(server) {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+}
+
+async function closedPort() {
+  const probe = createServer()
+  await listen(probe)
+  const address = probe.address()
+  assert.ok(address && typeof address === 'object')
+  const port = address.port
+  await new Promise(resolve => probe.close(resolve))
+  return port
 }
 
 test('normalizes role config and image endpoints', () => {
@@ -346,7 +365,7 @@ test('delegate_task starts a fresh worker on the configured execution route', as
     description: 'Fix parser bug',
     prompt: 'Fix the parser bug in src/parser.js and run npm test.',
   }, { agent: { id: 'lead' }, signal: signal() })
-  assert.deepEqual(result, { name: 'worker-1' })
+  assert.deepEqual(result, { name: 'worker-1', mode: 'auto' })
   assert.equal(harness.activations.length, 1)
   const request = harness.activations[0]
   assert.equal(request.provider, 'spawn')
@@ -692,6 +711,12 @@ test('custom image vendor keeps the exact endpoint and auth settings', () => {
     model: 'vendor-image',
     authHeader: 'X-API-Key',
     authPrefix: '',
+    requestFormat: 'json',
+    supportsReferenceImage: false,
+    async: false,
+    pollUrl: '',
+    pollIntervalMs: 2000,
+    pollTimeoutMs: 300000,
   })
   assert.equal(
     imageGenerationEndpoint('https://vendor.test/api/generate', CUSTOM_IMAGE_API_TYPE),
@@ -850,11 +875,583 @@ test('image API test endpoint sends a real request, reports success, and redacts
     const failure = await callRoute(route, 'POST', '/model-roles/api/image-providers/img-test/test')
     assert.equal(failure.status, 502)
     assert.equal(failure.body.code, 'image_connection_failed')
+    assert.equal(failure.body.stage, 'auth')
     assert.match(failure.body.error, /401/)
     assert.match(failure.body.error, /bad|invalid key/i)
     assert.equal(failure.body.error.includes(secret), false)
     assert.match(failure.body.error, /\[REDACTED\]/)
     assert.equal(received.length, 2)
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+
+test('normalizes multipart, async polling, reference image, and ComfyUI provider settings', () => {
+  const normalized = normalizeConfig({
+    roles: {},
+    imageProviders: [
+      {
+        id: 'custom-2',
+        label: 'Async Vendor',
+        type: CUSTOM_IMAGE_API_TYPE,
+        baseURL: 'https://vendor.test/generate',
+        model: 'vendor-image',
+        requestFormat: 'multipart',
+        async: true,
+        pollUrl: 'https://vendor.test/tasks/{taskId}',
+        pollIntervalMs: 250,
+        pollTimeoutMs: 60_000,
+        supportsReferenceImage: true,
+        authHeader: 'x-api-key',
+        authPrefix: '',
+      },
+      {
+        id: 'comfy-1',
+        label: 'Local Comfy',
+        type: COMFYUI_IMAGE_API_TYPE,
+        baseURL: 'http://127.0.0.1:8188',
+        model: 'ignored',
+        workflow: '{"6":{"inputs":{"text":""}}}',
+        promptPath: '6.inputs.text',
+        pollIntervalMs: 500,
+        pollTimeoutMs: 120_000,
+      },
+      { id: 'no-model', label: 'No model', type: 'custom-images', baseURL: 'https://vendor.test', model: '' },
+    ],
+  })
+  assert.equal(normalized.imageProviders.length, 2)
+  const custom = normalized.imageProviders.find(provider => provider.id === 'custom-2')
+  assert.equal(custom.requestFormat, 'multipart')
+  assert.equal(custom.async, true)
+  assert.equal(custom.pollUrl, 'https://vendor.test/tasks/{taskId}')
+  assert.equal(custom.pollIntervalMs, 250)
+  assert.equal(custom.pollTimeoutMs, 60_000)
+  assert.equal(custom.supportsReferenceImage, true)
+  const comfy = normalized.imageProviders.find(provider => provider.id === 'comfy-1')
+  assert.equal(comfy.model, '')
+  assert.equal(comfy.workflow, '{"6":{"inputs":{"text":""}}}')
+  assert.equal(comfy.promptPath, '6.inputs.text')
+  assert.equal(comfy.pollIntervalMs, 500)
+  assert.equal(comfy.pollTimeoutMs, 120_000)
+})
+
+test('multipart image requests send prompt, size, and reference image files', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'dsh-model-roles-multipart-'))
+  await writeFile(path.join(cwd, 'reference.png'), PNG)
+  await writeFile(path.join(cwd, 'mask.png'), PNG)
+  let received
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    received = {
+      method: req.method,
+      url: req.url,
+      contentType: req.headers['content-type'],
+      body: Buffer.concat(chunks).toString('utf8'),
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }] }))
+  })
+  try {
+    await listen(server)
+    const address = server.address()
+    assert.ok(address && typeof address === 'object')
+    const provider = {
+      id: 'img-multipart',
+      label: 'Multipart',
+      type: 'openai-images',
+      baseURL: `http://127.0.0.1:${address.port}/v1`,
+      model: 'image-model',
+      requestFormat: 'multipart',
+      supportsReferenceImage: true,
+    }
+    const roles = {
+      primary: { provider: '', model: '' },
+      worker: { provider: '', model: '' },
+      vision: { provider: '', model: '' },
+      image: { providerId: 'img-multipart', model: 'image-model' },
+    }
+    const harness = createHarness({ roles, imageProviders: [provider] }, { cwd })
+    harness.records.set('model-roles/img-multipart', { kind: 'api-key', key: 'secret' })
+    const tool = harness.definitions.get('generate_image')
+    const result = await tool.execute({
+      prompt: 'A masked square',
+      filename: 'out.png',
+      size: '512x512',
+      reference_image: 'reference.png',
+      mask: 'mask.png',
+    }, { agent: { id: 'lead' }, signal: signal() })
+    assert.deepEqual(result, { path: 'out.png', mediaType: 'image/png', bytes: PNG.length })
+    assert.equal(received.method, 'POST')
+    assert.equal(received.url, '/v1/images/generations')
+    assert.match(received.contentType, /^multipart\/form-data; boundary=/)
+    assert.match(received.body, /name="model"\r\n\r\nimage-model/)
+    assert.match(received.body, /name="prompt"\r\n\r\nA masked square/)
+    assert.match(received.body, /name="n"\r\n\r\n1/)
+    assert.match(received.body, /name="size"\r\n\r\n512x512/)
+    assert.match(received.body, /name="image"; filename="reference\.png"\r\nContent-Type: image\/png/)
+    assert.match(received.body, /name="mask"; filename="mask\.png"\r\nContent-Type: image\/png/)
+
+    await assert.rejects(
+      () => tool.execute({ prompt: 'No reference', mask: 'mask.png' }, { agent: { id: 'lead' }, signal: signal() }),
+      /mask requires reference_image/,
+    )
+    const unsupported = createHarness({
+      roles,
+      imageProviders: [{ ...provider, supportsReferenceImage: false }],
+    }, { cwd })
+    await assert.rejects(
+      () => unsupported.definitions.get('generate_image').execute(
+        { prompt: 'No reference support', reference_image: 'reference.png' },
+        { agent: { id: 'lead' }, signal: signal() },
+      ),
+      /does not declare reference image support/,
+    )
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('generate_image accepts common response shapes plus JSON reference image payloads', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'dsh-model-roles-variants-'))
+  await writeFile(path.join(cwd, 'reference.png'), PNG)
+  await writeFile(path.join(cwd, 'mask.png'), PNG)
+  let base = ''
+  let lastBody
+  const server = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/generated.png') {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(PNG)
+      return
+    }
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    lastBody = body
+    if (body.prompt === 'binary') {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(PNG)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (body.prompt === 'images-array') {
+      res.end(JSON.stringify({ images: [PNG.toString('base64')] }))
+    } else if (body.prompt === 'data-image') {
+      res.end(JSON.stringify({ data: [{ image: `data:image/png;base64,${PNG.toString('base64')}` }] }))
+    } else if (body.prompt === 'output-url') {
+      res.end(JSON.stringify({ output: [{ url: `${base}/generated.png` }] }))
+    } else {
+      res.end(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }] }))
+    }
+  })
+  try {
+    await listen(server)
+    const address = server.address()
+    assert.ok(address && typeof address === 'object')
+    base = `http://127.0.0.1:${address.port}`
+    const config = {
+      roles: {
+        primary: { provider: '', model: '' },
+        worker: { provider: '', model: '' },
+        vision: { provider: '', model: '' },
+        image: { providerId: 'img-variants', model: 'image-model' },
+      },
+      imageProviders: [{
+        id: 'img-variants',
+        label: 'Variants',
+        type: 'openai-images',
+        baseURL: `${base}/v1`,
+        model: 'image-model',
+        supportsReferenceImage: true,
+      }],
+    }
+    const harness = createHarness(config, { cwd })
+    const tool = harness.definitions.get('generate_image')
+    for (const [prompt, filename] of [
+      ['images-array', 'a.png'],
+      ['data-image', 'b.png'],
+      ['output-url', 'c.png'],
+      ['binary', 'd.png'],
+      ['json-reference', 'e.png'],
+    ]) {
+      const result = await tool.execute(
+        prompt === 'json-reference'
+          ? { prompt, filename, reference_image: 'reference.png', mask: 'mask.png' }
+          : { prompt, filename },
+        { agent: { id: 'lead' }, signal: signal() },
+      )
+      assert.equal(result.mediaType, 'image/png')
+      assert.equal(result.bytes, PNG.length)
+    }
+    assert.match(lastBody.image, /^data:image\/png;base64,/)
+    assert.match(lastBody.mask, /^data:image\/png;base64,/)
+    for (const filename of ['a.png', 'b.png', 'c.png', 'd.png', 'e.png']) {
+      assert.deepEqual(await readFile(path.join(cwd, filename)), PNG)
+    }
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('async image generation polls a task URL, handles failures, and times out', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'dsh-model-roles-async-'))
+  const requests = []
+  let polls = 0
+  const server = createServer(async (req, res) => {
+    requests.push(`${req.method} ${req.url}`)
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    if (req.method === 'POST' && req.url === '/generate') {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      const taskId = body.prompt === 'fail-please'
+        ? 'task-fail'
+        : (body.prompt === 'timeout-please' ? 'task-timeout' : 'task-1')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ task_id: taskId }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (req.url === '/tasks/task-1') {
+      polls += 1
+      res.end(JSON.stringify(polls === 1
+        ? { status: 'processing' }
+        : { status: 'completed', data: [{ b64_json: PNG.toString('base64') }] }))
+      return
+    }
+    if (req.url === '/tasks/task-fail') {
+      res.end(JSON.stringify({ status: 'failed', error: { message: 'moderation blocked' } }))
+      return
+    }
+    if (req.url === '/tasks/task-timeout') {
+      res.end(JSON.stringify({ status: 'processing' }))
+      return
+    }
+    res.end('{}')
+  })
+  try {
+    await listen(server)
+    const address = server.address()
+    assert.ok(address && typeof address === 'object')
+    const base = `http://127.0.0.1:${address.port}`
+    const provider = {
+      id: 'img-async',
+      label: 'Async',
+      type: CUSTOM_IMAGE_API_TYPE,
+      baseURL: `${base}/generate`,
+      model: 'vendor-image',
+      authHeader: 'X-API-Key',
+      authPrefix: '',
+      async: true,
+      pollUrl: `${base}/tasks/{taskId}`,
+      pollIntervalMs: 250,
+      pollTimeoutMs: 5_000,
+    }
+    const config = {
+      roles: {
+        primary: { provider: '', model: '' },
+        worker: { provider: '', model: '' },
+        vision: { provider: '', model: '' },
+        image: { providerId: 'img-async', model: 'vendor-image' },
+      },
+      imageProviders: [provider],
+    }
+    const harness = createHarness(config, { cwd })
+    const tool = harness.definitions.get('generate_image')
+    const result = await tool.execute({ prompt: 'hello', filename: 'async.png' }, { agent: { id: 'lead' }, signal: signal() })
+    assert.equal(result.path, 'async.png')
+    assert.equal(result.mediaType, 'image/png')
+    assert.equal(polls, 2)
+    assert.deepEqual(requests, [
+      'POST /generate',
+      'GET /tasks/task-1',
+      'GET /tasks/task-1',
+    ])
+    await assert.rejects(
+      () => tool.execute({ prompt: 'fail-please' }, { agent: { id: 'lead' }, signal: signal() }),
+      error => {
+        assert.equal(error.stage, 'api')
+        assert.match(error.message, /moderation blocked/)
+        return true
+      },
+    )
+    const timeoutHarness = createHarness({
+      roles: config.roles,
+      imageProviders: [{ ...provider, pollTimeoutMs: 1_000 }],
+    }, { cwd })
+    await assert.rejects(
+      () => timeoutHarness.definitions.get('generate_image').execute(
+        { prompt: 'timeout-please' },
+        { agent: { id: 'lead' }, signal: signal() },
+      ),
+      error => {
+        assert.equal(error.stage, 'timeout')
+        assert.match(error.message, /did not finish within 1 seconds/)
+        return true
+      },
+    )
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('ComfyUI workflows inject prompt, negative prompt, and uploaded images, then fetch the selected output node', async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'dsh-model-roles-comfy-'))
+  await writeFile(path.join(cwd, 'reference.png'), PNG)
+  await writeFile(path.join(cwd, 'mask.png'), PNG)
+  const requests = []
+  let uploads = 0
+  let histories = 0
+  let promptBody
+  const server = createServer(async (req, res) => {
+    requests.push(`${req.method} ${req.url}`)
+    if (req.method === 'POST' && req.url === '/upload/image') {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      uploads += 1
+      assert.match(req.headers['content-type'], /^multipart\/form-data; boundary=/)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(uploads === 1
+        ? { name: 'ref.png', subfolder: 'sub', type: 'input' }
+        : { name: 'mask.png', subfolder: '', type: 'input' }))
+      return
+    }
+    if (req.method === 'POST' && req.url === '/prompt') {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      promptBody = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ prompt_id: 'pid-1', number: 1, node_errors: {} }))
+      return
+    }
+    if (req.method === 'GET' && req.url === '/history/pid-1') {
+      histories += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(histories === 1 ? '{}' : JSON.stringify({
+        'pid-1': {
+          status: { status_str: 'success', completed: true },
+          outputs: {
+            '7': { images: [{ filename: 'wrong.png', subfolder: '', type: 'output' }] },
+            '9': { images: [{ filename: 'out.png', subfolder: 's', type: 'output' }] },
+          },
+        },
+      }))
+      return
+    }
+    if (req.method === 'GET' && req.url.startsWith('/view?')) {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(PNG)
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  try {
+    await listen(server)
+    const address = server.address()
+    assert.ok(address && typeof address === 'object')
+    const workflow = {
+      '6': { class_type: 'CLIPTextEncode', inputs: { text: '' } },
+      '7': { class_type: 'CLIPTextEncode', inputs: { text: '' } },
+      '9': { class_type: 'SaveImage', inputs: {} },
+      '10': { class_type: 'LoadImage', inputs: { image: '' } },
+      '11': { class_type: 'LoadImageMask', inputs: { image: '' } },
+    }
+    const config = {
+      roles: {
+        primary: { provider: '', model: '' },
+        worker: { provider: '', model: '' },
+        vision: { provider: '', model: '' },
+        image: { providerId: 'img-comfy', model: '' },
+      },
+      imageProviders: [{
+        id: 'img-comfy',
+        label: 'Local Comfy',
+        type: COMFYUI_IMAGE_API_TYPE,
+        baseURL: `http://127.0.0.1:${address.port}`,
+        model: '',
+        workflow: JSON.stringify(workflow),
+        promptPath: '6.inputs.text',
+        negativePromptPath: '7.inputs.text',
+        outputNodeId: '9',
+        imagePath: '10.inputs.image',
+        maskPath: '11.inputs.image',
+        pollIntervalMs: 250,
+        pollTimeoutMs: 5_000,
+      }],
+    }
+    const harness = createHarness(config, { cwd })
+    const tool = harness.definitions.get('generate_image')
+    assert.ok(tool)
+    const result = await tool.execute({
+      prompt: 'positive',
+      negative_prompt: 'negative',
+      reference_image: 'reference.png',
+      mask: 'mask.png',
+      filename: 'comfy.png',
+    }, { agent: { id: 'lead' }, signal: signal() })
+    assert.deepEqual(result, { path: 'comfy.png', mediaType: 'image/png', bytes: PNG.length })
+    assert.equal(promptBody.prompt['6'].inputs.text, 'positive')
+    assert.equal(promptBody.prompt['7'].inputs.text, 'negative')
+    assert.equal(promptBody.prompt['10'].inputs.image, 'sub/ref.png')
+    assert.equal(promptBody.prompt['11'].inputs.image, 'mask.png')
+    assert.equal(typeof promptBody.client_id, 'string')
+    assert.equal(uploads, 2)
+    assert.equal(histories, 2)
+    assert.equal(requests.includes('GET /view?filename=out.png&type=output&subfolder=s'), true)
+    assert.deepEqual(await readFile(path.join(cwd, 'comfy.png')), PNG)
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('image-provider route validates ComfyUI workflows, paths, and polling settings', async () => {
+  const harness = createHarness({ roles: {}, imageProviders: [] })
+  const route = harness.routes[0]
+  const workflow = {
+    '6': { class_type: 'CLIPTextEncode', inputs: { text: '' } },
+    '9': { class_type: 'SaveImage', inputs: {} },
+  }
+  const workflowText = JSON.stringify(workflow)
+  const created = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Comfy',
+    type: COMFYUI_IMAGE_API_TYPE,
+    baseURL: 'http://127.0.0.1:8188',
+    workflow: workflowText,
+    promptPath: '6.inputs.text',
+    outputNodeId: '9',
+    pollIntervalMs: 250,
+    pollTimeoutMs: 1_000,
+  })
+  assert.equal(created.status, 200)
+  const saved = harness.edits.at(-1).imageProviders.find(provider => provider.id === created.body.id)
+  assert.equal(saved.type, COMFYUI_IMAGE_API_TYPE)
+  assert.equal(saved.model, '')
+  assert.equal(saved.workflow, workflowText)
+  assert.equal(saved.promptPath, '6.inputs.text')
+  assert.equal(saved.outputNodeId, '9')
+  assert.equal(saved.pollIntervalMs, 250)
+
+  const badJson = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Bad', type: COMFYUI_IMAGE_API_TYPE, baseURL: 'http://127.0.0.1:8188', workflow: 'not json', promptPath: '6.inputs.text',
+  })
+  assert.equal(badJson.status, 400)
+  assert.equal(badJson.body.code, 'invalid_workflow')
+  const missingPromptPath = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Bad', type: COMFYUI_IMAGE_API_TYPE, baseURL: 'http://127.0.0.1:8188', workflow: workflowText, promptPath: '',
+  })
+  assert.equal(missingPromptPath.status, 400)
+  assert.equal(missingPromptPath.body.code, 'missing_prompt_path')
+  const missingPromptNode = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Bad', type: COMFYUI_IMAGE_API_TYPE, baseURL: 'http://127.0.0.1:8188', workflow: workflowText, promptPath: '6.inputs.missing',
+  })
+  assert.equal(missingPromptNode.status, 400)
+  assert.equal(missingPromptNode.body.code, 'prompt_path_not_found')
+  const missingOutputNode = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Bad', type: COMFYUI_IMAGE_API_TYPE, baseURL: 'http://127.0.0.1:8188', workflow: workflowText, promptPath: '6.inputs.text', outputNodeId: '999',
+  })
+  assert.equal(missingOutputNode.status, 400)
+  assert.equal(missingOutputNode.body.code, 'output_node_not_found')
+
+  const missingPollUrl = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Async', type: CUSTOM_IMAGE_API_TYPE, baseURL: 'https://vendor.test/gen', model: 'vendor-image', async: true, pollUrl: '',
+  })
+  assert.equal(missingPollUrl.status, 400)
+  assert.equal(missingPollUrl.body.code, 'missing_poll_url')
+  const badPollUrl = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Async', type: CUSTOM_IMAGE_API_TYPE, baseURL: 'https://vendor.test/gen', model: 'vendor-image', async: true, pollUrl: 'https://vendor.test/tasks/no-placeholder',
+  })
+  assert.equal(badPollUrl.status, 400)
+  assert.equal(badPollUrl.body.code, 'invalid_poll_url')
+  const badInterval = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Async', type: CUSTOM_IMAGE_API_TYPE, baseURL: 'https://vendor.test/gen', model: 'vendor-image', async: true, pollUrl: 'https://vendor.test/tasks/{taskId}', pollIntervalMs: 10,
+  })
+  assert.equal(badInterval.status, 400)
+  assert.equal(badInterval.body.code, 'invalid_poll_interval')
+  const badTimeout = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Async', type: CUSTOM_IMAGE_API_TYPE, baseURL: 'https://vendor.test/gen', model: 'vendor-image', async: true, pollUrl: 'https://vendor.test/tasks/{taskId}', pollTimeoutMs: 10_000_000,
+  })
+  assert.equal(badTimeout.status, 400)
+  assert.equal(badTimeout.body.code, 'invalid_poll_timeout')
+
+  const validAsync = await callRoute(route, 'POST', '/model-roles/api/image-providers', {
+    label: 'Async',
+    type: CUSTOM_IMAGE_API_TYPE,
+    baseURL: 'https://vendor.test/gen',
+    model: 'vendor-image',
+    requestFormat: 'multipart',
+    async: true,
+    pollUrl: 'https://vendor.test/tasks/{taskId}',
+    pollIntervalMs: 250,
+    pollTimeoutMs: 1_000,
+    supportsReferenceImage: true,
+  })
+  assert.equal(validAsync.status, 200)
+  const savedAsync = harness.edits.at(-1).imageProviders.find(provider => provider.id === validAsync.body.id)
+  assert.equal(savedAsync.requestFormat, 'multipart')
+  assert.equal(savedAsync.async, true)
+  assert.equal(savedAsync.supportsReferenceImage, true)
+  assert.equal(savedAsync.pollUrl, 'https://vendor.test/tasks/{taskId}')
+})
+
+test('image test endpoint classifies network, auth, protocol, and format failures', async () => {
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    if (req.url === '/auth/images/generations') {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'bad key' } }))
+      return
+    }
+    if (req.url === '/html/images/generations') {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html>not an image API</html>')
+      return
+    }
+    if (req.url === '/noimage/images/generations') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  try {
+    await listen(server)
+    const address = server.address()
+    assert.ok(address && typeof address === 'object')
+    const closed = await closedPort()
+    const base = `http://127.0.0.1:${address.port}`
+    const role = { provider: '', model: '' }
+    const config = {
+      roles: { primary: role, worker: role, vision: role, image: { providerId: '', model: '' } },
+      imageProviders: [
+        { id: 'img-auth', label: 'Auth', type: 'openai-images', baseURL: `${base}/auth`, model: 'image-model' },
+        { id: 'img-html', label: 'HTML', type: 'openai-images', baseURL: `${base}/html`, model: 'image-model' },
+        { id: 'img-format', label: 'Format', type: 'openai-images', baseURL: `${base}/noimage`, model: 'image-model' },
+        { id: 'img-network', label: 'Network', type: 'openai-images', baseURL: `http://127.0.0.1:${closed}/v1`, model: 'image-model' },
+      ],
+    }
+    const harness = createHarness(config)
+    const route = harness.routes[0]
+    const auth = await callRoute(route, 'POST', '/model-roles/api/image-providers/img-auth/test')
+    assert.equal(auth.status, 502)
+    assert.equal(auth.body.stage, 'auth')
+    assert.match(auth.body.error, /bad key/)
+    const protocol = await callRoute(route, 'POST', '/model-roles/api/image-providers/img-html/test')
+    assert.equal(protocol.status, 502)
+    assert.equal(protocol.body.stage, 'protocol')
+    assert.match(protocol.body.error, /non-JSON/)
+    assert.match(protocol.body.error, /not an image API/)
+    const format = await callRoute(route, 'POST', '/model-roles/api/image-providers/img-format/test')
+    assert.equal(format.status, 502)
+    assert.equal(format.body.stage, 'format')
+    const network = await callRoute(route, 'POST', '/model-roles/api/image-providers/img-network/test')
+    assert.equal(network.status, 502)
+    assert.equal(network.body.stage, 'network')
   } finally {
     await new Promise(resolve => server.close(resolve))
   }
@@ -1634,4 +2231,210 @@ test('session state does not offer a resume hint when the latest recorded select
   const state = await callRoute(harness.routes[0], 'GET', '/model-roles/api/session-state?sessionId=lead-1')
   assert.equal(state.body.previouslyUsedMultiModel, false)
   assert.equal(state.body.resumePrompt, false)
+})
+
+test('execution mode switches persist per session and restore through session state', async () => {
+  const records = new Map()
+  const storageDomain = {
+    async open(spec) {
+      assert.equal(spec.name, 'dsh_multi_model_roles')
+      return {
+        name: spec.name,
+        table(name) {
+          assert.equal(name, 'session_modes')
+          return {
+            get(key) {
+              return records.get(key)
+            },
+            async put(key, value) {
+              records.set(key, value)
+            },
+          }
+        },
+        async close() {},
+      }
+    },
+  }
+  const harness = createHarness({ roles: {}, imageProviders: [] }, { storageDomain })
+  const route = harness.routes[0]
+  const saved = await callRoute(route, 'PUT', '/model-roles/api/session-mode', {
+    sessionId: 'lead-1',
+    mode: 'batch',
+  })
+  assert.equal(saved.status, 200)
+  assert.deepEqual(saved.body, { ok: true, mode: 'batch' })
+  const state = await callRoute(route, 'GET', '/model-roles/api/session-state?sessionId=lead-1')
+  assert.equal(state.body.executionMode, 'batch')
+  const invalid = await callRoute(route, 'PUT', '/model-roles/api/session-mode', {
+    sessionId: 'lead-1',
+    mode: 'turbo',
+  })
+  assert.equal(invalid.status, 400)
+  assert.equal(invalid.body.code, 'invalid_execution_mode')
+
+  const revived = createHarness({ roles: {}, imageProviders: [] }, { storageDomain })
+  const restored = await callRoute(revived.routes[0], 'GET', '/model-roles/api/session-state?sessionId=lead-1')
+  assert.equal(restored.body.executionMode, 'batch')
+  const other = await callRoute(revived.routes[0], 'GET', '/model-roles/api/session-state?sessionId=lead-2')
+  assert.equal(other.body.executionMode, 'auto')
+})
+
+test('execution modes restrict delegation tools, reject disallowed calls, and echo the mode', async () => {
+  const harness = createHarness({
+    roles: {
+      primary: { provider: 'p', model: 'text' },
+      worker: { provider: 'p', model: 'text' },
+      vision: { provider: '', model: '' },
+      image: { providerId: '', model: '' },
+    },
+    imageProviders: [],
+  })
+  const route = harness.routes[0]
+  const virtual = { provider: VIRTUAL_PROVIDER, model: VIRTUAL_MODEL }
+  harness.lead.setModel(virtual)
+  harness.emit('session/event', { id: 'lead-1' }, { type: 'model/selection', data: virtual })
+  assert.equal(harness.guards[0]({ name: 'delegate_tasks', agent: harness.lead }), undefined)
+
+  await callRoute(route, 'PUT', '/model-roles/api/session-mode', { sessionId: 'lead-1', mode: 'single' })
+  assert.equal(harness.guards[0]({ name: 'delegate_task', agent: harness.lead }), undefined)
+  assert.match(harness.guards[0]({ name: 'delegate_tasks', agent: harness.lead }), /只允许使用 delegate_task/)
+  assert.match(harness.guards[0]({ name: 'run_mission', agent: harness.lead }), /只允许使用 delegate_task/)
+  await assert.rejects(
+    () => harness.definitions.get('delegate_tasks').execute({
+      tasks: [{ id: 'a', description: 'A', prompt: 'Do A' }],
+    }, { agent: harness.lead, signal: signal() }),
+    /只允许使用 delegate_task/,
+  )
+  assert.equal(harness.activations.length, 0)
+  const single = await harness.definitions.get('delegate_task').execute({
+    description: 'One',
+    prompt: 'Do one',
+  }, { agent: harness.lead, signal: signal() })
+  assert.deepEqual(single, { name: 'worker-1', mode: 'single' })
+  assert.match(
+    harness.definitions.get('delegate_task').output.render({}, single)[0].text,
+    /^本次模式：单任务\n/,
+  )
+
+  await callRoute(route, 'PUT', '/model-roles/api/session-mode', { sessionId: 'lead-1', mode: 'batch' })
+  assert.equal(harness.guards[0]({ name: 'delegate_tasks', agent: harness.lead }), undefined)
+  assert.match(harness.guards[0]({ name: 'delegate_task', agent: harness.lead }), /只允许使用 delegate_tasks/)
+  const batch = await harness.definitions.get('delegate_tasks').execute({
+    tasks: [{ id: 'b', description: 'B', prompt: 'Do B', depends_on: [] }],
+  }, { agent: harness.lead, signal: signal() })
+  assert.equal(batch.mode, 'batch')
+  assert.match(
+    harness.definitions.get('delegate_tasks').output.render({}, batch)[0].text,
+    /^本次模式：批量委派\n/,
+  )
+
+  await callRoute(route, 'PUT', '/model-roles/api/session-mode', { sessionId: 'lead-1', mode: 'mission' })
+  assert.equal(harness.guards[0]({ name: 'run_mission', agent: harness.lead }), undefined)
+  assert.match(harness.guards[0]({ name: 'delegate_task', agent: harness.lead }), /只允许使用 run_mission/)
+  assert.match(harness.guards[0]({ name: 'delegate_tasks', agent: harness.lead }), /只允许使用 run_mission/)
+  assert.match(
+    harness.definitions.get('run_mission').output.render({}, { mode: 'mission', answer: 'done', results: [] })[0].text,
+    /^本次模式：任务模式\n/,
+  )
+
+  await callRoute(route, 'PUT', '/model-roles/api/session-mode', { sessionId: 'lead-1', mode: 'auto' })
+  assert.equal(harness.guards[0]({ name: 'delegate_tasks', agent: harness.lead }), undefined)
+  assert.match(
+    harness.definitions.get('delegate_task').output.render({}, { name: 'w', mode: 'auto' })[0].text,
+    /^本次模式：自动（实际工具：delegate_task）\n/,
+  )
+})
+
+test('virtual model requests carry the session execution mode in the prompt and tool descriptions', async () => {
+  const harness = createHarness({
+    roles: {
+      primary: { provider: 'p', model: 'text' },
+      worker: { provider: '', model: '' },
+      vision: { provider: '', model: '' },
+      image: { providerId: '', model: '' },
+    },
+    imageProviders: [],
+  })
+  await callRoute(harness.routes[0], 'PUT', '/model-roles/api/session-mode', {
+    sessionId: 'lead-1',
+    mode: 'single',
+  })
+  const adapter = harness.adapters[0].adapter
+  const tools = [
+    { name: 'delegate_task', description: 'Single.', parameters: {} },
+    { name: 'delegate_tasks', description: 'Batch.', parameters: {} },
+    { name: 'run_mission', description: 'Mission.', parameters: {} },
+  ]
+  for await (const _chunk of adapter.stream({
+    provider: VIRTUAL_PROVIDER,
+    model: VIRTUAL_MODEL,
+    sessionId: 'lead-1',
+    system: 'Base system.',
+    messages: [],
+    tools,
+  })) {
+    // Consume the stream.
+  }
+  const sent = harness.streamCalls.at(-1)
+  assert.match(sent.system, /^Base system\./)
+  assert.match(sent.system, /本会话当前执行模式：单任务/)
+  const annotated = sent.tools.find(tool => tool.name === 'delegate_tasks')
+  assert.match(annotated.description, /当前执行模式：单任务/)
+  assert.match(annotated.description, /不允许调用本工具；请改用 delegate_task/)
+  assert.equal(sent.tools.find(tool => tool.name === 'delegate_task').description.includes('不允许'), false)
+})
+
+test('switching execution mode mid-delegation does not interrupt the running batch', async () => {
+  let resolveResult
+  let markStarted
+  const started = new Promise(resolve => { markStarted = resolve })
+  const harness = createHarness({
+    roles: {
+      primary: { provider: 'p', model: 'text' },
+      worker: { provider: 'p', model: 'text' },
+      vision: { provider: '', model: '' },
+      image: { providerId: '', model: '' },
+    },
+    imageProviders: [],
+  }, {
+    startActivation: async () => {
+      markStarted()
+      return {
+        name: 'worker-1',
+        childId: 'child-1',
+        result: new Promise(resolve => { resolveResult = resolve }),
+        dispose: async () => {},
+      }
+    },
+  })
+  const route = harness.routes[0]
+  const virtual = { provider: VIRTUAL_PROVIDER, model: VIRTUAL_MODEL }
+  harness.lead.setModel(virtual)
+  harness.emit('session/event', { id: 'lead-1' }, { type: 'model/selection', data: virtual })
+  await callRoute(route, 'PUT', '/model-roles/api/session-mode', { sessionId: 'lead-1', mode: 'batch' })
+  const execution = harness.definitions.get('delegate_tasks').execute({
+    tasks: [{ id: 'a', description: 'A', prompt: 'Do A', depends_on: [] }],
+  }, { agent: harness.lead, signal: signal() })
+  await started
+  await callRoute(route, 'PUT', '/model-roles/api/session-mode', { sessionId: 'lead-1', mode: 'mission' })
+  assert.match(harness.guards[0]({ name: 'delegate_tasks', agent: harness.lead }), /只允许使用 run_mission/)
+  resolveResult({
+    stopReason: 'completed',
+    output: [],
+    structured: {
+      summary: 'done',
+      findings: [],
+      changedFiles: [],
+      tests: [],
+      confidence: 'high',
+      blockers: [],
+    },
+  })
+  const result = await execution
+  assert.equal(result.mode, 'batch')
+  assert.equal(result.results[0].status, 'completed')
+  assert.match(
+    harness.definitions.get('delegate_tasks').output.render({}, result)[0].text,
+    /^本次模式：批量委派\n/,
+  )
 })

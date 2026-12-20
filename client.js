@@ -48,6 +48,13 @@ window.__ModuleLoader__.load({
         dockDismiss: 'Not now',
         dockCancel: 'Cancel',
         dockLoading: 'Checking multi-model roles...',
+        execModeLabel: 'Execution mode',
+        execModeHint: 'Applies to every later delegation in this session; switching takes effect immediately.',
+        execModeChanged: 'Execution mode: {mode}',
+        execMode_auto: 'Auto',
+        execMode_single: 'Single task',
+        execMode_batch: 'Batch delegation',
+        execMode_mission: 'Mission mode',
         testCostNote: 'Sends a real request and may cost a small amount.',
         primaryLabel: 'Primary model',
         primaryHelp: 'Used for planning and acceptance when this chat selects Multi-model roles in the model picker. A primary model is required.',
@@ -68,11 +75,20 @@ window.__ModuleLoader__.load({
         optionalRolesNote: 'Execution, vision, and image models are optional. Unselected roles provide no extra tools; the primary model works directly. With all three unset, only the primary model is used.',
         catalogFailures: '{count} model provider(s) could not be listed. The remaining choices are shown.',
         imageApisTitle: 'Image APIs',
-        imageApisHelp: 'Two API types: OpenAI Images appends /images/generations to the Base URL; Custom vendor uses the exact endpoint URL and a configurable auth header. Both require a JSON response containing data[0].b64_json or data[0].url. API keys are stored in DSH’s credential store and are never shown again.',
-        testHint: 'Test connection sends one real image-generation request and validates the returned image. Nothing is saved, and the request may incur a small charge.',
+        imageApisHelp: 'Image API types: OpenAI Images appends /images/generations to the Base URL; Custom vendor uses the exact endpoint URL; ComfyUI runs a workflow JSON on a ComfyUI server. Non-ComfyUI APIs can send JSON or multipart requests, use optional async task polling, and accept optional reference images. Responses may use common shapes such as data[0].b64_json, data[0].url, data[0].image, images[0], output arrays, or a direct image body. API keys are stored in DSH’s credential store and are never shown again.',
+        testHint: 'Test connection sends one real image-generation request (including async polling or a ComfyUI workflow when configured) and validates the returned image. Nothing is saved, and the request may incur a small charge.',
         testConnection: 'Test connection',
         testSucceeded: 'Connection works: generated {mediaType} image ({bytes} bytes) in {seconds}s. The test image was not saved.',
-        testFailed: 'Connection failed: {message}',
+        testFailed: 'Connection failed ({stage}): {message}',
+        stageNetwork: 'network unreachable',
+        stageAuth: 'authentication failed',
+        stageProtocol: 'endpoint or protocol mismatch',
+        stageFormat: 'response format mismatch',
+        stageTimeout: 'request timed out',
+        stageApi: 'provider returned an error',
+        stageConfig: 'incomplete configuration',
+        stageDownload: 'image download failed',
+        stageUnknown: 'request failed',
         noProviders: 'No image APIs configured.',
         keyReady: 'API key stored',
         keyMissing: 'No API key set',
@@ -85,6 +101,7 @@ window.__ModuleLoader__.load({
         fieldType: 'API type',
         typeOpenAi: 'OpenAI Images',
         typeCustom: 'Custom vendor',
+        typeComfy: 'ComfyUI',
         fieldBaseUrl: 'Base URL',
         fieldBaseUrlPlaceholder: 'https://api.openai.com/v1',
         fieldModel: 'Model name',
@@ -102,15 +119,48 @@ window.__ModuleLoader__.load({
         saveImage: 'Add image API',
         saveImageEdit: 'Save changes',
         cancelEdit: 'Cancel',
-        typeOpenAiHelp: 'Uses Base URL + /images/generations.',
-        typeCustomHelp: 'Uses the exact endpoint URL. Request and response must follow the OpenAI Images JSON format.',
+        typeOpenAiHelp: 'Uses Base URL + /images/generations. The request format, async polling, and reference image options below apply.',
+        typeCustomHelp: 'Uses the exact endpoint URL with the selected request format and auth header.',
+        typeComfyHelp: 'Runs the workflow JSON below on a ComfyUI server through its HTTP API.',
+        fieldComfyBaseUrl: 'ComfyUI address',
+        fieldComfyBaseUrlPlaceholder: 'http://127.0.0.1:8188',
+        fieldComfyBaseUrlHelp: 'Root address of the ComfyUI server; the plugin calls /prompt, /history, /view, and /upload/image.',
+        fieldRequestFormat: 'Request format',
+        requestJson: 'JSON',
+        requestMultipart: 'multipart/form-data',
+        fieldAsync: 'Async task polling',
+        fieldAsyncHelp: 'Treat the submit response as a task id and poll the poll URL until an image is returned or the wait times out.',
+        fieldPollUrl: 'Poll URL template',
+        fieldPollUrlPlaceholder: 'https://api.example.com/tasks/{taskId}',
+        fieldPollUrlHelp: 'Use {taskId} where the task id belongs, for example https://api.example.com/tasks/{taskId}.',
+        fieldPollInterval: 'Polling interval (seconds)',
+        fieldPollIntervalHelp: 'Time to wait between polls (0.25-300 seconds).',
+        fieldPollTimeout: 'Maximum wait (seconds)',
+        fieldPollTimeoutHelp: 'Stop waiting after this many seconds (1-3600 seconds).',
+        fieldReferenceSupport: 'Support reference images (image-to-image)',
+        fieldReferenceSupportHelp: 'When enabled, generate_image accepts reference_image and mask. Multipart sends them as image and mask file fields; JSON sends them as data URLs.',
+        fieldComfyWorkflow: 'Workflow JSON',
+        fieldComfyWorkflowHelp: 'Paste the ComfyUI workflow in API format (exported with “Save (API Format)”). Use node ids as object keys.',
+        fieldComfyWorkflowPlaceholder: '{"6": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}}}',
+        fieldPromptPath: 'Prompt injection path',
+        fieldPromptPathPlaceholder: '6.inputs.text',
+        fieldPromptPathHelp: 'Dotted path to the prompt input, for example 6.inputs.text.',
+        fieldNegativePath: 'Negative prompt path (optional)',
+        fieldNegativePathHelp: 'Dotted path that receives generate_image.negative_prompt. Leave empty if the workflow has no negative prompt input.',
+        fieldOutputNode: 'Output node ID (optional)',
+        fieldOutputNodePlaceholder: '9',
+        fieldOutputNodeHelp: 'Node whose images are used as the result. Leave empty to use the first output node that returns an image.',
+        fieldImagePath: 'Reference image workflow path (optional)',
+        fieldImagePathHelp: 'Dotted path that receives the uploaded reference image filename. generate_image then uploads reference_image to /upload/image and injects the name here.',
+        fieldMaskPath: 'Mask workflow path (optional)',
+        fieldMaskPathHelp: 'Dotted path that receives the uploaded mask filename. generate_image then uploads mask to /upload/image and injects the name here.',
         unavailableOption: 'Unavailable — clear selection',
         savedImage: 'Image API saved.',
         removedImage: 'Image API removed.',
         confirmRemove: 'Remove image API “{name}”? Its stored key will also be removed.',
         errMissingLabel: 'Enter a display name for the image API.',
         errMissingModel: 'Enter a model name.',
-        errMissingBaseUrl: 'Enter a base URL or endpoint URL.',
+        errMissingBaseUrl: 'Enter a Base URL, endpoint URL, or ComfyUI address.',
         errInvalidBaseUrl: 'Enter a valid http(s) URL.',
         errUrlProtocol: 'The URL must use http or https.',
         errUrlCredentials: 'Do not put credentials in the URL. Enter the API key separately.',
@@ -134,6 +184,23 @@ window.__ModuleLoader__.load({
         errTooLarge: 'The request was too large.',
         errProviderNotFound: 'That image API no longer exists.',
         errTooManyImages: 'At most 30 image APIs can be configured.',
+        errMissingWorkflow: 'Paste a ComfyUI workflow JSON.',
+        errInvalidWorkflow: 'The workflow JSON is not valid JSON or is not an object keyed by node id.',
+        errWorkflowTooLarge: 'The workflow JSON is too large (at most 256 KB).',
+        errMissingPromptPath: 'Enter the prompt injection path for the ComfyUI workflow.',
+        errInvalidPromptPath: 'The prompt injection path is invalid. Use a dotted path such as 6.inputs.text.',
+        errPromptPathNotFound: 'The prompt injection path does not exist in the workflow.',
+        errInvalidWorkflowPath: 'The workflow path is invalid. Use a dotted path such as 6.inputs.text.',
+        errWorkflowPathNotFound: 'A configured workflow path does not exist in the workflow.',
+        errOutputNodeNotFound: 'The output node ID does not exist in the workflow.',
+        errUnsupportedRequestFormat: 'The selected request format is not supported.',
+        errMissingPollUrl: 'Enter a poll URL template when async polling is enabled.',
+        errInvalidPollUrl: 'The poll URL template must be a valid http(s) URL containing {taskId}.',
+        errInvalidPollInterval: 'Polling interval must be between 0.25 and 300 seconds.',
+        errInvalidPollTimeout: 'Maximum wait must be between 1 and 3600 seconds.',
+        errInvalidExecutionMode: 'The selected execution mode is not supported.',
+        errExecutionModeStorageFailed: 'Could not save the execution mode. Try again.',
+        errMissingSessionId: 'The session id is missing. Reload the page.',
         errBadResponse: 'The plugin returned an unexpected response.',
         errNetwork: 'Could not reach the DSH host.',
         errGeneric: 'The operation failed. Check the plugin logs for details.',
@@ -179,6 +246,13 @@ window.__ModuleLoader__.load({
         dockDismiss: '暂不',
         dockCancel: '取消',
         dockLoading: '正在检查多模型分工…',
+        execModeLabel: '执行模式',
+        execModeHint: '对当前会话后续所有委派持续生效，切换即时生效。',
+        execModeChanged: '执行模式：{mode}',
+        execMode_auto: '自动',
+        execMode_single: '单任务',
+        execMode_batch: '批量委派',
+        execMode_mission: '任务模式',
         testCostNote: '将发送真实请求，可能产生少量费用。',
         primaryLabel: '主力模型',
         primaryHelp: '当对话在模型列表中选择「多模型分工」时，用这个模型规划和验收。必须选择主力模型。',
@@ -199,11 +273,20 @@ window.__ModuleLoader__.load({
         optionalRolesNote: '执行、识图、生图模型都是可选项。不选择时不提供对应工具，由主力模型直接工作；三个都不选时只使用主力模型。',
         catalogFailures: '有 {count} 个模型供应商未能列出，当前显示其余可用选项。',
         imageApisTitle: '生图 API',
-        imageApisHelp: '支持两种接口类型：OpenAI Images 会在 Base URL 后追加 /images/generations；自定义厂家直接使用填写的完整接口地址和认证请求头。两者都要求返回 data[0].b64_json 或 data[0].url。API Key 存入 DSH 凭证存储，保存后不再显示。',
-        testHint: '「测试连接」会实际发送一次生图请求并检查返回图片，不会保存到工作区，可能产生少量费用。',
+        imageApisHelp: '支持三种接口类型：OpenAI Images 会在 Base URL 后追加 /images/generations；自定义厂家直接使用填写的完整接口地址；ComfyUI 在 ComfyUI 服务器上运行工作流 JSON。非 ComfyUI 接口可发送 JSON 或 multipart 请求、使用可选的异步任务轮询，并支持可选的参考图。响应兼容 data[0].b64_json、data[0].url、data[0].image、images[0]、output 数组等常见格式，也支持直接返回图片。API Key 存入 DSH 凭证存储，保存后不再显示。',
+        testHint: '「测试连接」会实际发送一次生图请求（配置了异步轮询或 ComfyUI 时也会等待生成完成）并检查返回图片，不会保存到工作区，可能产生少量费用。',
         testConnection: '测试连接',
         testSucceeded: '连接成功：已生成 {mediaType} 图片（{bytes} 字节），耗时 {seconds} 秒。测试图片未保存。',
-        testFailed: '连接失败：{message}',
+        testFailed: '连接失败（{stage}）：{message}',
+        stageNetwork: '网络不通',
+        stageAuth: '鉴权失败',
+        stageProtocol: '接口或协议不匹配',
+        stageFormat: '返回格式不符',
+        stageTimeout: '请求超时',
+        stageApi: '服务商返回错误',
+        stageConfig: '配置不完整',
+        stageDownload: '图片下载失败',
+        stageUnknown: '请求失败',
         noProviders: '尚未配置生图 API。',
         keyReady: '已存 API Key',
         keyMissing: '未设置 API Key',
@@ -216,6 +299,7 @@ window.__ModuleLoader__.load({
         fieldType: '接口类型',
         typeOpenAi: 'OpenAI Images',
         typeCustom: '自定义厂家',
+        typeComfy: 'ComfyUI',
         fieldBaseUrl: 'Base URL',
         fieldBaseUrlPlaceholder: 'https://api.openai.com/v1',
         fieldModel: '模型名',
@@ -233,15 +317,48 @@ window.__ModuleLoader__.load({
         saveImage: '添加生图 API',
         saveImageEdit: '保存修改',
         cancelEdit: '取消',
-        typeOpenAiHelp: '在 Base URL 后追加 /images/generations。',
-        typeCustomHelp: '使用填写的完整接口地址；请求和响应仍需遵循 OpenAI Images 的 JSON 格式。',
+        typeOpenAiHelp: '在 Base URL 后追加 /images/generations；下方的请求格式、异步轮询和参考图选项同样适用。',
+        typeCustomHelp: '使用填写的完整接口地址，并采用所选的请求格式和认证请求头。',
+        typeComfyHelp: '在 ComfyUI 服务器上通过 HTTP 接口运行下方的工作流 JSON。',
+        fieldComfyBaseUrl: 'ComfyUI 地址',
+        fieldComfyBaseUrlPlaceholder: 'http://127.0.0.1:8188',
+        fieldComfyBaseUrlHelp: 'ComfyUI 服务器的根地址；插件会调用 /prompt、/history、/view 和 /upload/image。',
+        fieldRequestFormat: '请求格式',
+        requestJson: 'JSON',
+        requestMultipart: 'multipart/form-data',
+        fieldAsync: '异步任务轮询',
+        fieldAsyncHelp: '把提交响应当作任务 id，按轮询地址查询，直到返回图片或等待超时。',
+        fieldPollUrl: '轮询地址模板',
+        fieldPollUrlPlaceholder: 'https://api.example.com/tasks/{taskId}',
+        fieldPollUrlHelp: '在任务 id 的位置写 {taskId}，例如 https://api.example.com/tasks/{taskId}。',
+        fieldPollInterval: '轮询间隔（秒）',
+        fieldPollIntervalHelp: '两次轮询之间的等待时间（0.25-300 秒）。',
+        fieldPollTimeout: '最长等待（秒）',
+        fieldPollTimeoutHelp: '超过这个时间后停止等待（1-3600 秒）。',
+        fieldReferenceSupport: '支持参考图（图生图）',
+        fieldReferenceSupportHelp: '启用后，generate_image 可以接收 reference_image 和 mask。multipart 以 image、mask 文件字段发送；JSON 以 data URL 发送。',
+        fieldComfyWorkflow: '工作流 JSON',
+        fieldComfyWorkflowHelp: '粘贴 API 格式的 ComfyUI 工作流（用「Save (API Format)」导出），节点 id 作为对象键。',
+        fieldComfyWorkflowPlaceholder: '{"6": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}}}',
+        fieldPromptPath: '提示词注入路径',
+        fieldPromptPathPlaceholder: '6.inputs.text',
+        fieldPromptPathHelp: '提示词输入位置的路径，例如 6.inputs.text。',
+        fieldNegativePath: '负面提示词路径（可选）',
+        fieldNegativePathHelp: '接收 generate_image.negative_prompt 的路径；工作流没有负面提示词输入时留空。',
+        fieldOutputNode: '输出节点 ID（可选）',
+        fieldOutputNodePlaceholder: '9',
+        fieldOutputNodeHelp: '使用该节点输出的图片；留空则使用第一个返回图片的输出节点。',
+        fieldImagePath: '参考图工作流路径（可选）',
+        fieldImagePathHelp: '接收上传后的参考图文件名的路径；generate_image 会先把 reference_image 上传到 /upload/image，再把文件名写入这里。',
+        fieldMaskPath: '蒙版工作流路径（可选）',
+        fieldMaskPathHelp: '接收上传后的蒙版文件名的路径；generate_image 会先把 mask 上传到 /upload/image，再把文件名写入这里。',
         unavailableOption: '当前不可用 — 清除选择',
         savedImage: '生图 API 已保存。',
         removedImage: '生图 API 已移除。',
         confirmRemove: '移除生图 API「{name}」？已保存的 Key 也会一并删除。',
         errMissingLabel: '请填写生图 API 的显示名称。',
         errMissingModel: '请填写模型名。',
-        errMissingBaseUrl: '请填写 Base URL 或生图接口地址。',
+        errMissingBaseUrl: '请填写 Base URL、生图接口地址或 ComfyUI 地址。',
         errInvalidBaseUrl: '请输入有效的 http(s) 网址。',
         errUrlProtocol: '网址必须使用 http 或 https。',
         errUrlCredentials: '请不要把凭证写进网址，请另行填写 API Key。',
@@ -265,6 +382,23 @@ window.__ModuleLoader__.load({
         errTooLarge: '请求内容过大。',
         errProviderNotFound: '该生图 API 已不存在。',
         errTooManyImages: '最多只能配置 30 个生图 API。',
+        errMissingWorkflow: '请粘贴 ComfyUI 工作流 JSON。',
+        errInvalidWorkflow: '工作流不是有效的 JSON，或者不是以节点 id 为键的对象。',
+        errWorkflowTooLarge: '工作流 JSON 过大（最多 256 KB）。',
+        errMissingPromptPath: '请填写 ComfyUI 工作流的提示词注入路径。',
+        errInvalidPromptPath: '提示词注入路径无效，请使用 6.inputs.text 这类路径。',
+        errPromptPathNotFound: '工作流中不存在该提示词注入路径。',
+        errInvalidWorkflowPath: '工作流路径无效，请使用 6.inputs.text 这类路径。',
+        errWorkflowPathNotFound: '工作流中不存在所配置的路径。',
+        errOutputNodeNotFound: '工作流中不存在该输出节点 ID。',
+        errUnsupportedRequestFormat: '所选请求格式不受支持。',
+        errMissingPollUrl: '启用异步轮询时必须填写轮询地址模板。',
+        errInvalidPollUrl: '轮询地址模板必须是包含 {taskId} 的有效 http(s) 网址。',
+        errInvalidPollInterval: '轮询间隔必须在 0.25-300 秒之间。',
+        errInvalidPollTimeout: '最长等待必须在 1-3600 秒之间。',
+        errInvalidExecutionMode: '所选执行模式不受支持。',
+        errExecutionModeStorageFailed: '执行模式保存失败，请重试。',
+        errMissingSessionId: '缺少会话 ID，请刷新页面。',
         errBadResponse: '插件返回了无法识别的响应。',
         errNetwork: '无法连接 DSH Host。',
         errGeneric: '操作失败，请查看插件日志了解详情。',
@@ -301,6 +435,34 @@ window.__ModuleLoader__.load({
       too_many_image_apis: 'errTooManyImages',
       invalid_response: 'errBadResponse',
       network_error: 'errNetwork',
+      missing_workflow: 'errMissingWorkflow',
+      invalid_workflow: 'errInvalidWorkflow',
+      workflow_too_large: 'errWorkflowTooLarge',
+      missing_prompt_path: 'errMissingPromptPath',
+      invalid_prompt_path: 'errInvalidPromptPath',
+      prompt_path_not_found: 'errPromptPathNotFound',
+      invalid_workflow_path: 'errInvalidWorkflowPath',
+      workflow_path_not_found: 'errWorkflowPathNotFound',
+      output_node_not_found: 'errOutputNodeNotFound',
+      unsupported_request_format: 'errUnsupportedRequestFormat',
+      missing_poll_url: 'errMissingPollUrl',
+      invalid_poll_url: 'errInvalidPollUrl',
+      invalid_poll_interval: 'errInvalidPollInterval',
+      invalid_poll_timeout: 'errInvalidPollTimeout',
+      invalid_execution_mode: 'errInvalidExecutionMode',
+      execution_mode_storage_failed: 'errExecutionModeStorageFailed',
+      missing_session_id: 'errMissingSessionId',
+    }
+
+    const STAGE_KEYS = {
+      network: 'stageNetwork',
+      auth: 'stageAuth',
+      protocol: 'stageProtocol',
+      format: 'stageFormat',
+      timeout: 'stageTimeout',
+      api: 'stageApi',
+      config: 'stageConfig',
+      download: 'stageDownload',
     }
 
     function errorText(t, error) {
@@ -397,6 +559,45 @@ window.__ModuleLoader__.load({
         cursor: not-allowed;
         opacity: 0.6;
       }
+      .dsh-mr-textarea {
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 170px;
+        padding: 8px 10px;
+        border: 1px solid var(--dsw-alias-border-l2);
+        border-radius: 8px;
+        outline: none;
+        background: var(--dsw-alias-bg-base);
+        color: var(--dsw-alias-label-primary);
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 12px;
+        line-height: 1.5;
+        resize: vertical;
+      }
+      .dsh-mr-textarea:disabled {
+        cursor: not-allowed;
+        opacity: 0.6;
+      }
+      .dsh-mr-check {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        cursor: pointer;
+        color: var(--dsw-alias-label-primary);
+        font-size: 13px;
+      }
+      .dsh-mr-check input {
+        flex: 0 0 auto;
+        width: 15px;
+        height: 15px;
+        margin: 2px 0 0;
+        accent-color: var(--dsw-alias-brand-primary);
+      }
+      .dsh-mr-check-help {
+        margin: 4px 0 0 23px;
+        color: var(--dsw-alias-label-secondary);
+        font-size: 12px;
+      }
       .dsh-mr-readonly {
         box-sizing: border-box;
         width: 100%;
@@ -414,6 +615,7 @@ window.__ModuleLoader__.load({
       }
       .dsh-mr-select:focus-visible,
       .dsh-mr-input:focus-visible,
+      .dsh-mr-textarea:focus-visible,
       .dsh-mr-button:focus-visible {
         outline: 2px solid var(--dsw-alias-brand-primary);
         outline-offset: 2px;
@@ -613,6 +815,10 @@ window.__ModuleLoader__.load({
       .dsh-mr-dock-row .dsh-mr-select {
         flex: 1 1 240px;
       }
+      .dsh-mr-dock-row .dsh-mr-label {
+        margin: 0;
+        white-space: nowrap;
+      }
       @media (max-width: 680px) {
         .dsh-mr-head {
           flex-direction: column;
@@ -654,6 +860,7 @@ window.__ModuleLoader__.load({
         const detail = body && typeof body.error === 'string' ? body.error : `Request failed (HTTP ${response.status}).`
         const error = new Error(detail)
         error.code = body && typeof body.code === 'string' ? body.code : 'request_failed'
+        if (body && typeof body.stage === 'string') error.stage = body.stage
         throw error
       }
       if (body === undefined || body === null || typeof body !== 'object') {
@@ -688,11 +895,29 @@ window.__ModuleLoader__.load({
         apiKey: '',
         authHeader: 'Authorization',
         authPrefix: 'Bearer',
+        requestFormat: 'json',
+        async: false,
+        pollUrl: '',
+        pollIntervalSeconds: 2,
+        pollTimeoutSeconds: 300,
+        supportsReferenceImage: false,
+        workflow: '',
+        promptPath: '',
+        negativePromptPath: '',
+        outputNodeId: '',
+        imagePath: '',
+        maskPath: '',
       }
     }
 
     function imageTypeLabel(t, type) {
-      return t(type === 'custom-images' ? 'typeCustom' : 'typeOpenAi')
+      if (type === 'custom-images') return t('typeCustom')
+      if (type === 'comfyui') return t('typeComfy')
+      return t('typeOpenAi')
+    }
+
+    function providerName(t, provider) {
+      return provider.model === '' ? provider.label : `${provider.label} (${provider.model})`
     }
 
     function formatNumber(value) {
@@ -743,9 +968,10 @@ window.__ModuleLoader__.load({
       const isVirtual = current !== null
         ? current.provider === 'model-roles' && current.model === 'multi'
         : state?.isVirtual === true
+      const showModeControl = isVirtual && state !== null
       const showNoPrimary = isVirtual && state !== null && state.primaryConfigured === false
       const showResume = !isVirtual && state !== null && state.resumePrompt === true
-      if (!showNoPrimary && !showResume) return null
+      if (!showModeControl && !showResume) return null
 
       async function openPrimaryPicker() {
         setExpanded(true)
@@ -832,6 +1058,28 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function changeMode(mode) {
+        if (!sessionId || busy !== '') return
+        setBusy('mode')
+        setError('')
+        setNotice('')
+        try {
+          const result = await requestJson('/session-mode', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, mode }),
+          })
+          const nextMode = typeof result.mode === 'string' ? result.mode : mode
+          setState(previous => previous === null ? previous : { ...previous, executionMode: nextMode })
+          setNotice(t('execModeChanged').replace('{mode}', t(`execMode_${nextMode}`)))
+        } catch (err) {
+          setError(errorText(t, err))
+          await loadState()
+        } finally {
+          setBusy('')
+        }
+      }
+
       const groups = catalog?.groups ?? []
       const primaryButton = 'dsh-mr-button dsh-mr-button--primary'
       return h('div', {
@@ -840,33 +1088,49 @@ window.__ModuleLoader__.load({
         'aria-label': t('title'),
       },
       h('style', null, STYLE),
-      h('div', { className: 'dsh-mr-dock-text' }, showNoPrimary ? t('dockNoPrimary') : t('dockResumePrompt')),
-      h('div', { className: 'dsh-mr-actions' },
-        showNoPrimary
-          ? h('button', {
-            className: primaryButton,
-            type: 'button',
-            disabled: busy !== '',
-            onClick: expanded
-              ? () => { setExpanded(false); setError(''); setNotice('') }
-              : openPrimaryPicker,
-          }, expanded ? t('dockCancel') : t('dockGoSettings'))
-          : [
-            h('button', {
-              key: 'restore',
+      showModeControl ? h('div', { className: 'dsh-mr-dock-row' },
+        h('span', { className: 'dsh-mr-label', style: { margin: 0 } }, t('execModeLabel')),
+        h('select', {
+          id: 'dsh-mr-execution-mode',
+          className: 'dsh-mr-select',
+          value: state.executionMode ?? 'auto',
+          disabled: busy !== '',
+          'aria-label': t('execModeLabel'),
+          onChange: event => { void changeMode(event.target.value) },
+        },
+        ...['auto', 'single', 'batch', 'mission'].map(mode => h('option', { key: mode, value: mode }, t(`execMode_${mode}`)))),
+        h('span', { className: 'dsh-mr-help', style: { margin: 0 } }, t('execModeHint'))) : null,
+      showNoPrimary || showResume
+        ? h('div', { className: 'dsh-mr-dock-text' }, showNoPrimary ? t('dockNoPrimary') : t('dockResumePrompt'))
+        : null,
+      showNoPrimary || showResume
+        ? h('div', { className: 'dsh-mr-actions' },
+          showNoPrimary
+            ? h('button', {
               className: primaryButton,
               type: 'button',
               disabled: busy !== '',
-              onClick: restore,
-            }, busy === 'restore' ? t('saving') : t('dockResume')),
-            h('button', {
-              key: 'dismiss',
-              className: 'dsh-mr-button',
-              type: 'button',
-              disabled: busy !== '',
-              onClick: dismissResume,
-            }, t('dockDismiss')),
-          ]),
+              onClick: expanded
+                ? () => { setExpanded(false); setError(''); setNotice('') }
+                : openPrimaryPicker,
+            }, expanded ? t('dockCancel') : t('dockGoSettings'))
+            : [
+              h('button', {
+                key: 'restore',
+                className: primaryButton,
+                type: 'button',
+                disabled: busy !== '',
+                onClick: restore,
+              }, busy === 'restore' ? t('saving') : t('dockResume')),
+              h('button', {
+                key: 'dismiss',
+                className: 'dsh-mr-button',
+                type: 'button',
+                disabled: busy !== '',
+                onClick: dismissResume,
+              }, t('dockDismiss')),
+            ])
+        : null,
       showNoPrimary && expanded ? h('div', { className: 'dsh-mr-dock-row' },
         h('select', {
           className: 'dsh-mr-select',
@@ -1028,14 +1292,27 @@ window.__ModuleLoader__.load({
 
       function editProvider(provider) {
         setEditingId(provider.id)
+        const comfy = provider.type === 'comfyui'
         setForm({
           label: provider.label,
-          type: provider.type === 'custom-images' ? 'custom-images' : 'openai-images',
+          type: provider.type === 'custom-images' ? 'custom-images' : (comfy ? 'comfyui' : 'openai-images'),
           baseURL: provider.baseURL,
-          model: provider.model,
+          model: comfy ? '' : provider.model,
           apiKey: '',
           authHeader: provider.authHeader || 'Authorization',
           authPrefix: typeof provider.authPrefix === 'string' ? provider.authPrefix : 'Bearer',
+          requestFormat: provider.requestFormat === 'multipart' ? 'multipart' : 'json',
+          async: provider.async === true,
+          pollUrl: provider.pollUrl || '',
+          pollIntervalSeconds: Math.max(0.25, Number(provider.pollIntervalMs ?? 2000) / 1000),
+          pollTimeoutSeconds: Math.max(1, Number(provider.pollTimeoutMs ?? 300000) / 1000),
+          supportsReferenceImage: provider.supportsReferenceImage === true,
+          workflow: provider.workflow || '',
+          promptPath: provider.promptPath || '',
+          negativePromptPath: provider.negativePromptPath || '',
+          outputNodeId: provider.outputNodeId || '',
+          imagePath: provider.imagePath || '',
+          maskPath: provider.maskPath || '',
         })
         setFormError('')
         setNotice(null)
@@ -1048,15 +1325,35 @@ window.__ModuleLoader__.load({
         setBusy('image')
         setNotice(null)
         setFormError('')
+        const comfy = form.type === 'comfyui'
         const payload = {
           label: form.label,
           type: form.type,
           baseURL: form.baseURL,
-          model: form.model,
+          model: comfy ? '' : form.model,
         }
-        if (form.type === 'custom-images') {
+        if (form.type === 'custom-images' || comfy) {
           payload.authHeader = form.authHeader
           payload.authPrefix = form.authPrefix
+        }
+        if (comfy) {
+          payload.workflow = form.workflow
+          payload.promptPath = form.promptPath
+          payload.negativePromptPath = form.negativePromptPath
+          payload.outputNodeId = form.outputNodeId
+          payload.imagePath = form.imagePath
+          payload.maskPath = form.maskPath
+          payload.pollIntervalMs = Math.round(Number(form.pollIntervalSeconds) * 1000)
+          payload.pollTimeoutMs = Math.round(Number(form.pollTimeoutSeconds) * 1000)
+        } else {
+          payload.requestFormat = form.requestFormat === 'multipart' ? 'multipart' : 'json'
+          payload.async = form.async === true
+          payload.supportsReferenceImage = form.supportsReferenceImage === true
+          if (form.async === true) {
+            payload.pollUrl = form.pollUrl
+            payload.pollIntervalMs = Math.round(Number(form.pollIntervalSeconds) * 1000)
+            payload.pollTimeoutMs = Math.round(Number(form.pollTimeoutSeconds) * 1000)
+          }
         }
         if (editingId !== '') payload.id = editingId
         if (form.apiKey.trim() !== '') payload.apiKey = form.apiKey
@@ -1113,7 +1410,14 @@ window.__ModuleLoader__.load({
           const message = error && error.code === 'image_connection_failed'
             ? error.message
             : errorText(t, error)
-          setTestResult({ id: provider.id, ok: false, text: t('testFailed').replace('{message}', message) })
+          const stage = error && typeof error.stage === 'string' && STAGE_KEYS[error.stage]
+            ? t(STAGE_KEYS[error.stage])
+            : t('stageUnknown')
+          setTestResult({
+            id: provider.id,
+            ok: false,
+            text: t('testFailed').replace('{stage}', stage).replace('{message}', message),
+          })
         } finally {
           setBusy('')
           await refresh(true, false)
@@ -1200,7 +1504,7 @@ window.__ModuleLoader__.load({
           h('option', { value: '' }, t('noImageOption')),
           stale ? h('option', { value: image.providerId }, t('unavailableOption')) : null,
           ...providers.map(provider => h('option', { key: provider.id, value: provider.id },
-            `${provider.label} · ${provider.model}`))),
+            providerName(t, provider)))),
           h('p', { className: 'dsh-mr-help' }, t('imageHelp')))
       }
 
@@ -1321,7 +1625,15 @@ window.__ModuleLoader__.load({
             : data.imageProviders.map(provider => h('div', { className: 'dsh-mr-provider', key: provider.id },
               h('div', { className: 'dsh-mr-provider-meta' },
                 h('span', { className: 'dsh-mr-provider-name' }, provider.label),
-                h('span', { className: 'dsh-mr-muted' }, `${provider.model} · ${imageTypeLabel(t, provider.type)}`),
+                h('span', { className: 'dsh-mr-muted' },
+                  [
+                    provider.model,
+                    imageTypeLabel(t, provider.type),
+                    provider.type !== 'comfyui' && provider.type !== undefined && provider.requestFormat === 'multipart'
+                      ? t('requestMultipart')
+                      : null,
+                    provider.async === true ? t('fieldAsync') : null,
+                  ].filter(Boolean).join(' · ')),
                 h('span', { className: 'dsh-mr-mono' }, provider.baseURL),
                 h('span', {
                   className: provider.apiKeyConfigured ? 'dsh-mr-muted dsh-mr-key--ok' : 'dsh-mr-muted',
@@ -1340,7 +1652,7 @@ window.__ModuleLoader__.load({
                   disabled: busy !== '',
                   title: t('testHint'),
                   onClick: () => testProvider(provider),
-                  'aria-label': `${t('testConnection')} ${provider.label} (${provider.model})`,
+                  'aria-label': `${t('testConnection')} ${providerName(t, provider)}`,
                 }, busy === `test:${provider.id}` ? t('testingConnection') : t('testConnection')),
                 h('span', { className: 'dsh-mr-muted' }, t('testCostNote')),
                 h('button', {
@@ -1348,14 +1660,14 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   disabled: busy !== '',
                   onClick: () => editProvider(provider),
-                  'aria-label': `${t('edit')} ${provider.label} (${provider.model})`,
+                  'aria-label': `${t('edit')} ${providerName(t, provider)}`,
                 }, t('edit')),
                 h('button', {
                   className: 'dsh-mr-button dsh-mr-button--danger',
                   type: 'button',
                   disabled: busy !== '' || removeBusy,
                   onClick: () => removeProvider(provider),
-                  'aria-label': `${t('remove')} ${provider.label} (${provider.model})`,
+                  'aria-label': `${t('remove')} ${providerName(t, provider)}`,
                 }, busy === `remove:${provider.id}` ? t('removing') : t('remove')))))),
         h('form', { className: 'dsh-mr-form', onSubmit: saveProvider },
           h('h3', { className: 'dsh-mr-section-title', style: { margin: 0 } }, t(editingId === '' ? 'addTitle' : 'editTitle')),
@@ -1387,11 +1699,13 @@ window.__ModuleLoader__.load({
                 },
               },
               h('option', { value: 'openai-images' }, t('typeOpenAi')),
-              h('option', { value: 'custom-images' }, t('typeCustom'))),
-              h('p', { className: 'dsh-mr-help' }, t(form.type === 'custom-images' ? 'typeCustomHelp' : 'typeOpenAiHelp'))),
+              h('option', { value: 'custom-images' }, t('typeCustom')),
+              h('option', { value: 'comfyui' }, t('typeComfy'))),
+              h('p', { className: 'dsh-mr-help' },
+                t(form.type === 'custom-images' ? 'typeCustomHelp' : (form.type === 'comfyui' ? 'typeComfyHelp' : 'typeOpenAiHelp')))),
             h('div', { className: 'dsh-mr-field' },
               h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-base' },
-                t(form.type === 'custom-images' ? 'fieldEndpoint' : 'fieldBaseUrl')),
+                t(form.type === 'custom-images' ? 'fieldEndpoint' : (form.type === 'comfyui' ? 'fieldComfyBaseUrl' : 'fieldBaseUrl'))),
               h('input', {
                 id: 'dsh-mr-provider-base',
                 className: 'dsh-mr-input',
@@ -1400,25 +1714,28 @@ window.__ModuleLoader__.load({
                 maxLength: 2048,
                 'aria-invalid': formError !== '' ? true : undefined,
                 value: form.baseURL,
-                placeholder: t(form.type === 'custom-images' ? 'fieldEndpointPlaceholder' : 'fieldBaseUrlPlaceholder'),
+                placeholder: t(form.type === 'custom-images' ? 'fieldEndpointPlaceholder' : (form.type === 'comfyui' ? 'fieldComfyBaseUrlPlaceholder' : 'fieldBaseUrlPlaceholder')),
                 disabled: busy !== '',
                 onChange: event => setForm(previous => ({ ...previous, baseURL: event.target.value })),
-              })),
-            h('div', { className: 'dsh-mr-field' },
-              h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-model' }, t('fieldModel')),
-              h('input', {
-                id: 'dsh-mr-provider-model',
-                className: 'dsh-mr-input',
-                type: 'text',
-                required: true,
-                maxLength: 200,
-                'aria-invalid': formError !== '' ? true : undefined,
-                value: form.model,
-                placeholder: t('fieldModelPlaceholder'),
-                disabled: busy !== '',
-                onChange: event => setForm(previous => ({ ...previous, model: event.target.value })),
-              })),
-            ...(form.type === 'custom-images' ? [
+              }),
+              form.type === 'comfyui' ? h('p', { className: 'dsh-mr-help' }, t('fieldComfyBaseUrlHelp')) : null),
+            ...(form.type === 'comfyui' ? [] : [
+              h('div', { key: 'model', className: 'dsh-mr-field' },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-model' }, t('fieldModel')),
+                h('input', {
+                  id: 'dsh-mr-provider-model',
+                  className: 'dsh-mr-input',
+                  type: 'text',
+                  required: true,
+                  maxLength: 200,
+                  'aria-invalid': formError !== '' ? true : undefined,
+                  value: form.model,
+                  placeholder: t('fieldModelPlaceholder'),
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, model: event.target.value })),
+                })),
+            ]),
+            ...(form.type === 'custom-images' || form.type === 'comfyui' ? [
               h('div', { key: 'auth-header', className: 'dsh-mr-field' },
                 h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-auth-header' }, t('fieldAuthHeader')),
                 h('input', {
@@ -1449,6 +1766,207 @@ window.__ModuleLoader__.load({
                   onChange: event => setForm(previous => ({ ...previous, authPrefix: event.target.value })),
                 }),
                 h('p', { className: 'dsh-mr-help' }, t('fieldAuthPrefixHelp'))),
+            ] : []),
+            ...(form.type === 'comfyui' ? [] : [
+              h('div', { key: 'request-format', className: 'dsh-mr-field' },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-request-format' }, t('fieldRequestFormat')),
+                h('select', {
+                  id: 'dsh-mr-provider-request-format',
+                  className: 'dsh-mr-select',
+                  value: form.requestFormat,
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, requestFormat: event.target.value })),
+                },
+                h('option', { value: 'json' }, t('requestJson')),
+                h('option', { value: 'multipart' }, t('requestMultipart')))),
+              h('div', { key: 'async', className: 'dsh-mr-field', style: { gridColumn: '1 / -1' } },
+                h('label', { className: 'dsh-mr-check' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: form.async,
+                    disabled: busy !== '',
+                    onChange: event => setForm(previous => ({ ...previous, async: event.target.checked })),
+                  }),
+                  h('span', null, t('fieldAsync'))),
+                h('p', { className: 'dsh-mr-check-help' }, t('fieldAsyncHelp'))),
+              ...(form.async ? [
+                h('div', { key: 'poll-url', className: 'dsh-mr-field', style: { gridColumn: '1 / -1' } },
+                  h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-poll-url' }, t('fieldPollUrl')),
+                  h('input', {
+                    id: 'dsh-mr-provider-poll-url',
+                    className: 'dsh-mr-input',
+                    type: 'text',
+                    required: true,
+                    maxLength: 2048,
+                    autoComplete: 'off',
+                    'aria-invalid': formError !== '' ? true : undefined,
+                    value: form.pollUrl,
+                    placeholder: t('fieldPollUrlPlaceholder'),
+                    disabled: busy !== '',
+                    onChange: event => setForm(previous => ({ ...previous, pollUrl: event.target.value })),
+                  }),
+                  h('p', { className: 'dsh-mr-help' }, t('fieldPollUrlHelp'))),
+                h('div', { key: 'poll-interval', className: 'dsh-mr-field' },
+                  h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-poll-interval' }, t('fieldPollInterval')),
+                  h('input', {
+                    id: 'dsh-mr-provider-poll-interval',
+                    className: 'dsh-mr-input',
+                    type: 'number',
+                    required: true,
+                    min: 0.25,
+                    max: 300,
+                    step: 0.25,
+                    'aria-invalid': formError !== '' ? true : undefined,
+                    value: String(form.pollIntervalSeconds),
+                    disabled: busy !== '',
+                    onChange: event => setForm(previous => ({ ...previous, pollIntervalSeconds: event.target.value })),
+                  }),
+                  h('p', { className: 'dsh-mr-help' }, t('fieldPollIntervalHelp'))),
+                h('div', { key: 'poll-timeout', className: 'dsh-mr-field' },
+                  h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-poll-timeout' }, t('fieldPollTimeout')),
+                  h('input', {
+                    id: 'dsh-mr-provider-poll-timeout',
+                    className: 'dsh-mr-input',
+                    type: 'number',
+                    required: true,
+                    min: 1,
+                    max: 3600,
+                    step: 1,
+                    'aria-invalid': formError !== '' ? true : undefined,
+                    value: String(form.pollTimeoutSeconds),
+                    disabled: busy !== '',
+                    onChange: event => setForm(previous => ({ ...previous, pollTimeoutSeconds: event.target.value })),
+                  }),
+                  h('p', { className: 'dsh-mr-help' }, t('fieldPollTimeoutHelp'))),
+              ] : []),
+              h('div', { key: 'reference-support', className: 'dsh-mr-field', style: { gridColumn: '1 / -1' } },
+                h('label', { className: 'dsh-mr-check' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: form.supportsReferenceImage,
+                    disabled: busy !== '',
+                    onChange: event => setForm(previous => ({ ...previous, supportsReferenceImage: event.target.checked })),
+                  }),
+                  h('span', null, t('fieldReferenceSupport'))),
+                h('p', { className: 'dsh-mr-check-help' }, t('fieldReferenceSupportHelp'))),
+            ]),
+            ...(form.type === 'comfyui' ? [
+              h('div', { key: 'workflow', className: 'dsh-mr-field', style: { gridColumn: '1 / -1' } },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-workflow' }, t('fieldComfyWorkflow')),
+                h('textarea', {
+                  id: 'dsh-mr-provider-workflow',
+                  className: 'dsh-mr-textarea',
+                  required: true,
+                  rows: 10,
+                  spellCheck: false,
+                  'aria-invalid': formError !== '' ? true : undefined,
+                  value: form.workflow,
+                  placeholder: t('fieldComfyWorkflowPlaceholder'),
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, workflow: event.target.value })),
+                }),
+                h('p', { className: 'dsh-mr-help' }, t('fieldComfyWorkflowHelp'))),
+              h('div', { key: 'prompt-path', className: 'dsh-mr-field' },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-prompt-path' }, t('fieldPromptPath')),
+                h('input', {
+                  id: 'dsh-mr-provider-prompt-path',
+                  className: 'dsh-mr-input',
+                  type: 'text',
+                  required: true,
+                  maxLength: 500,
+                  autoComplete: 'off',
+                  'aria-invalid': formError !== '' ? true : undefined,
+                  value: form.promptPath,
+                  placeholder: t('fieldPromptPathPlaceholder'),
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, promptPath: event.target.value })),
+                }),
+                h('p', { className: 'dsh-mr-help' }, t('fieldPromptPathHelp'))),
+              h('div', { key: 'negative-path', className: 'dsh-mr-field' },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-negative-path' }, t('fieldNegativePath')),
+                h('input', {
+                  id: 'dsh-mr-provider-negative-path',
+                  className: 'dsh-mr-input',
+                  type: 'text',
+                  maxLength: 500,
+                  autoComplete: 'off',
+                  value: form.negativePromptPath,
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, negativePromptPath: event.target.value })),
+                }),
+                h('p', { className: 'dsh-mr-help' }, t('fieldNegativePathHelp'))),
+              h('div', { key: 'output-node', className: 'dsh-mr-field' },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-output-node' }, t('fieldOutputNode')),
+                h('input', {
+                  id: 'dsh-mr-provider-output-node',
+                  className: 'dsh-mr-input',
+                  type: 'text',
+                  maxLength: 100,
+                  autoComplete: 'off',
+                  value: form.outputNodeId,
+                  placeholder: t('fieldOutputNodePlaceholder'),
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, outputNodeId: event.target.value })),
+                }),
+                h('p', { className: 'dsh-mr-help' }, t('fieldOutputNodeHelp'))),
+              h('div', { key: 'image-path', className: 'dsh-mr-field' },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-image-path' }, t('fieldImagePath')),
+                h('input', {
+                  id: 'dsh-mr-provider-image-path',
+                  className: 'dsh-mr-input',
+                  type: 'text',
+                  maxLength: 500,
+                  autoComplete: 'off',
+                  value: form.imagePath,
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, imagePath: event.target.value })),
+                }),
+                h('p', { className: 'dsh-mr-help' }, t('fieldImagePathHelp'))),
+              h('div', { key: 'mask-path', className: 'dsh-mr-field' },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-mask-path' }, t('fieldMaskPath')),
+                h('input', {
+                  id: 'dsh-mr-provider-mask-path',
+                  className: 'dsh-mr-input',
+                  type: 'text',
+                  maxLength: 500,
+                  autoComplete: 'off',
+                  value: form.maskPath,
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, maskPath: event.target.value })),
+                }),
+                h('p', { className: 'dsh-mr-help' }, t('fieldMaskPathHelp'))),
+              h('div', { key: 'comfy-poll-interval', className: 'dsh-mr-field' },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-comfy-poll-interval' }, t('fieldPollInterval')),
+                h('input', {
+                  id: 'dsh-mr-provider-comfy-poll-interval',
+                  className: 'dsh-mr-input',
+                  type: 'number',
+                  required: true,
+                  min: 0.25,
+                  max: 300,
+                  step: 0.25,
+                  'aria-invalid': formError !== '' ? true : undefined,
+                  value: String(form.pollIntervalSeconds),
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, pollIntervalSeconds: event.target.value })),
+                }),
+                h('p', { className: 'dsh-mr-help' }, t('fieldPollIntervalHelp'))),
+              h('div', { key: 'comfy-poll-timeout', className: 'dsh-mr-field' },
+                h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-comfy-poll-timeout' }, t('fieldPollTimeout')),
+                h('input', {
+                  id: 'dsh-mr-provider-comfy-poll-timeout',
+                  className: 'dsh-mr-input',
+                  type: 'number',
+                  required: true,
+                  min: 1,
+                  max: 3600,
+                  step: 1,
+                  'aria-invalid': formError !== '' ? true : undefined,
+                  value: String(form.pollTimeoutSeconds),
+                  disabled: busy !== '',
+                  onChange: event => setForm(previous => ({ ...previous, pollTimeoutSeconds: event.target.value })),
+                }),
+                h('p', { className: 'dsh-mr-help' }, t('fieldPollTimeoutHelp'))),
             ] : []),
             h('div', { className: 'dsh-mr-field', style: { gridColumn: '1 / -1' } },
               h('label', { className: 'dsh-mr-label', htmlFor: 'dsh-mr-provider-key' }, t('fieldKey')),

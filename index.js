@@ -12,18 +12,29 @@ export const inject = [
 ]
 
 export const API_PREFIX = '/model-roles/api'
-const MAX_BODY_BYTES = 128 * 1024
+const MAX_BODY_BYTES = 1024 * 1024
 const MAX_ANALYZE_IMAGE_BYTES = 64 * 1024 * 1024
 const MAX_GENERATED_IMAGE_BYTES = 64 * 1024 * 1024
+const MAX_GENERATED_IMAGE_RESPONSE_BYTES = 128 * 1024 * 1024
 const IMAGE_API_TYPE = 'openai-images'
 export const CUSTOM_IMAGE_API_TYPE = 'custom-images'
-const IMAGE_API_TYPES = [IMAGE_API_TYPE, CUSTOM_IMAGE_API_TYPE]
+export const COMFYUI_IMAGE_API_TYPE = 'comfyui'
+const IMAGE_API_TYPES = [IMAGE_API_TYPE, CUSTOM_IMAGE_API_TYPE, COMFYUI_IMAGE_API_TYPE]
+const IMAGE_REQUEST_FORMATS = ['json', 'multipart']
 const AUTH_HEADER_PATTERN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
 const RESERVED_AUTH_HEADERS = new Set([
   'host', 'content-length', 'content-type', 'accept', 'connection', 'transfer-encoding',
   'upgrade', 'origin', 'referer', 'cookie', 'set-cookie', 'te', 'trailer', 'proxy-authorization',
 ])
 const IMAGE_TIMEOUT_MS = 120_000
+const IMAGE_POLL_MIN_INTERVAL_MS = 250
+const IMAGE_POLL_MAX_INTERVAL_MS = 300_000
+const IMAGE_POLL_DEFAULT_INTERVAL_MS = 2_000
+const IMAGE_POLL_MIN_TIMEOUT_MS = 1_000
+const IMAGE_POLL_MAX_TIMEOUT_MS = 3_600_000
+const IMAGE_POLL_DEFAULT_TIMEOUT_MS = 300_000
+const IMAGE_WORKFLOW_MAX_CHARS = 262_144
+const WORKFLOW_FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
 const ANALYSIS_CACHE_LIMIT = 24
 const ROLE_NAMES = ['primary', 'worker', 'vision']
 const EFFORT_ROLES = new Set(['worker', 'vision'])
@@ -43,6 +54,32 @@ export const VIRTUAL_PROVIDER = 'model-roles'
 export const VIRTUAL_MODEL = 'multi'
 const VIRTUAL_PROVIDER_NAME = '分工模式'
 const VIRTUAL_MODEL_NAME = '多模型分工'
+export const EXECUTION_MODES = ['auto', 'single', 'batch', 'mission']
+const EXECUTION_MODE_LABELS = { auto: '自动', single: '单任务', batch: '批量委派', mission: '任务模式' }
+const DELEGATION_TOOL_NAMES = ['delegate_task', 'delegate_tasks', 'run_mission']
+const EXECUTION_MODE_TOOL = {
+  auto: undefined,
+  single: 'delegate_task',
+  batch: 'delegate_tasks',
+  mission: 'run_mission',
+}
+const EXECUTION_MODE_DOMAIN_SPEC = {
+  name: 'dsh_multi_model_roles',
+  version: 1,
+  layout: 'per-record',
+  tables: {
+    session_modes: {
+      valueSchema: {
+        parse(value) {
+          if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+            throw new Error('An execution mode record must be an object.')
+          }
+          return { mode: normalizeExecutionMode(value.mode) }
+        },
+      },
+    },
+  },
+}
 
 function httpError(status, message, code = 'request_failed') {
   const error = new Error(message)
@@ -98,12 +135,52 @@ export function normalizeConfig(input) {
     const model = cleanText(candidate.model)
     const rawType = cleanText(candidate.type)
     const type = IMAGE_API_TYPES.includes(rawType) ? rawType : IMAGE_API_TYPE
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || seen.has(id) || !label || !baseURL || !model) continue
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || seen.has(id) || !label || !baseURL) continue
+    if (type !== COMFYUI_IMAGE_API_TYPE && !model) continue
     seen.add(id)
-    const provider = { id, label, type, baseURL, model }
-    if (type === CUSTOM_IMAGE_API_TYPE) {
+    const provider = { id, label, type, baseURL, model: type === COMFYUI_IMAGE_API_TYPE ? '' : model }
+    if (type === CUSTOM_IMAGE_API_TYPE || type === COMFYUI_IMAGE_API_TYPE) {
       provider.authHeader = cleanText(candidate.authHeader) || 'Authorization'
       provider.authPrefix = typeof candidate.authPrefix === 'string' ? candidate.authPrefix.trim() : 'Bearer'
+    }
+    if (type === COMFYUI_IMAGE_API_TYPE) {
+      provider.workflow = typeof candidate.workflow === 'string' ? candidate.workflow : ''
+      provider.promptPath = cleanText(candidate.promptPath)
+      provider.negativePromptPath = cleanText(candidate.negativePromptPath)
+      provider.outputNodeId = cleanText(candidate.outputNodeId)
+      provider.imagePath = cleanText(candidate.imagePath)
+      provider.maskPath = cleanText(candidate.maskPath)
+      provider.pollIntervalMs = normalizeInteger(
+        candidate.pollIntervalMs,
+        IMAGE_POLL_DEFAULT_INTERVAL_MS,
+        IMAGE_POLL_MIN_INTERVAL_MS,
+        IMAGE_POLL_MAX_INTERVAL_MS,
+      )
+      provider.pollTimeoutMs = normalizeInteger(
+        candidate.pollTimeoutMs,
+        IMAGE_POLL_DEFAULT_TIMEOUT_MS,
+        IMAGE_POLL_MIN_TIMEOUT_MS,
+        IMAGE_POLL_MAX_TIMEOUT_MS,
+      )
+    } else {
+      provider.requestFormat = IMAGE_REQUEST_FORMATS.includes(cleanText(candidate.requestFormat))
+        ? cleanText(candidate.requestFormat)
+        : 'json'
+      provider.supportsReferenceImage = candidate.supportsReferenceImage === true
+      provider.async = candidate.async === true
+      provider.pollUrl = cleanText(candidate.pollUrl)
+      provider.pollIntervalMs = normalizeInteger(
+        candidate.pollIntervalMs,
+        IMAGE_POLL_DEFAULT_INTERVAL_MS,
+        IMAGE_POLL_MIN_INTERVAL_MS,
+        IMAGE_POLL_MAX_INTERVAL_MS,
+      )
+      provider.pollTimeoutMs = normalizeInteger(
+        candidate.pollTimeoutMs,
+        IMAGE_POLL_DEFAULT_TIMEOUT_MS,
+        IMAGE_POLL_MIN_TIMEOUT_MS,
+        IMAGE_POLL_MAX_TIMEOUT_MS,
+      )
     }
     providers.push(provider)
   }
@@ -436,33 +513,231 @@ export function imageGenerationEndpoint(baseURL, type = IMAGE_API_TYPE) {
   return url.toString()
 }
 
+function readBooleanInput(value, fallback) {
+  if (value === undefined || value === null) return fallback
+  if (typeof value === 'boolean') return value
+  if (value === 'true') return true
+  if (value === 'false') return false
+  return fallback
+}
+
+function jsonPathSegments(raw) {
+  const text = cleanText(raw)
+  if (text === '') throw codedError('The workflow path must not be empty.', 'invalid_workflow_path')
+  if (/[[\]]/.test(text.replace(/\[\d+\]/g, ''))) {
+    throw codedError(`The workflow path "${text}" contains an unsupported bracket segment.`, 'invalid_workflow_path')
+  }
+  const segments = text.replace(/\[(\d+)\]/g, '.$1').split('.')
+  if (segments.length === 0 || segments.some(segment => segment === '')) {
+    throw codedError(`The workflow path "${text}" is not a valid dot or bracket path.`, 'invalid_workflow_path')
+  }
+  for (const segment of segments) {
+    if (WORKFLOW_FORBIDDEN_SEGMENTS.has(segment)) {
+      throw codedError(`The workflow path "${text}" contains a reserved segment.`, 'invalid_workflow_path')
+    }
+  }
+  return segments
+}
+
+function findWorkflowPath(root, segments) {
+  let node = root
+  for (const segment of segments) {
+    if (node === null || typeof node !== 'object' || !Object.prototype.hasOwnProperty.call(node, segment)) {
+      return { found: false }
+    }
+    node = node[segment]
+  }
+  return { found: true, value: node }
+}
+
+function setWorkflowPath(root, segments, value) {
+  let node = root
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index]
+    if (node === null || typeof node !== 'object' || !Object.prototype.hasOwnProperty.call(node, segment)) {
+      throw codedError('The workflow path does not exist.', 'workflow_path_not_found')
+    }
+    node = node[segment]
+  }
+  const last = segments[segments.length - 1]
+  if (node === null || typeof node !== 'object' || !Object.prototype.hasOwnProperty.call(node, last)) {
+    throw codedError('The workflow path does not exist.', 'workflow_path_not_found')
+  }
+  node[last] = value
+}
+
+function parseWorkflowJson(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw codedError('Workflow JSON is required for a ComfyUI image API.', 'missing_workflow')
+  }
+  if (raw.length > IMAGE_WORKFLOW_MAX_CHARS) {
+    throw codedError(`Workflow JSON must be at most ${IMAGE_WORKFLOW_MAX_CHARS} characters.`, 'workflow_too_large')
+  }
+  let workflow
+  try {
+    workflow = JSON.parse(raw)
+  } catch (error) {
+    throw codedError(`Workflow JSON is not valid JSON: ${errorMessage(error)}`, 'invalid_workflow')
+  }
+  if (workflow === null || typeof workflow !== 'object' || Array.isArray(workflow)) {
+    throw codedError('Workflow JSON must be a JSON object keyed by node id.', 'invalid_workflow')
+  }
+  return workflow
+}
+
+function parsePollIntervalMs(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback
+  const number = Number(value)
+  if (!Number.isFinite(number) || number < IMAGE_POLL_MIN_INTERVAL_MS || number > IMAGE_POLL_MAX_INTERVAL_MS) {
+    throw codedError(
+      `Poll interval must be between ${IMAGE_POLL_MIN_INTERVAL_MS / 1000} and ${IMAGE_POLL_MAX_INTERVAL_MS / 1000} seconds.`,
+      'invalid_poll_interval',
+    )
+  }
+  return Math.round(number)
+}
+
+function parsePollTimeoutMs(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback
+  const number = Number(value)
+  if (!Number.isFinite(number) || number < IMAGE_POLL_MIN_TIMEOUT_MS || number > IMAGE_POLL_MAX_TIMEOUT_MS) {
+    throw codedError(
+      `Maximum wait must be between ${IMAGE_POLL_MIN_TIMEOUT_MS / 1000} and ${IMAGE_POLL_MAX_TIMEOUT_MS / 1000} seconds.`,
+      'invalid_poll_timeout',
+    )
+  }
+  return Math.round(number)
+}
+
+function validatePollUrlTemplate(raw) {
+  const text = cleanText(raw)
+  if (text === '') throw codedError('A poll URL template is required.', 'missing_poll_url')
+  if (!text.includes('{taskId}')) {
+    throw codedError('The poll URL template must contain the {taskId} placeholder.', 'invalid_poll_url')
+  }
+  let url
+  try {
+    url = new URL(text.replaceAll('{taskId}', '0'))
+  } catch {
+    throw codedError('The poll URL template must be a valid http(s) URL.', 'invalid_poll_url')
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw codedError('The poll URL template must use http or https.', 'invalid_poll_url')
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw codedError('The poll URL template must not contain credentials. Enter the API key separately.', 'invalid_poll_url')
+  }
+  return text
+}
+
+function workflowPathForSave(workflow, raw, label, invalidCode, missingCode) {
+  const text = cleanText(raw)
+  if (text === '') return ''
+  let segments
+  try {
+    segments = jsonPathSegments(text)
+  } catch (error) {
+    throw httpError(400, `${label} is invalid: ${errorMessage(error)}`, invalidCode)
+  }
+  if (!findWorkflowPath(workflow, segments).found) {
+    throw httpError(400, `${label} "${text}" does not exist in the workflow.`, missingCode)
+  }
+  return text
+}
+
+function imageInputError(error, fallbackCode) {
+  return httpError(400, errorMessage(error), typeof error?.code === 'string' ? error.code : fallbackCode)
+}
+
 function parseImageProviderInput(raw, existing) {
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const pick = key => (source[key] === undefined ? existing?.[key] : source[key])
   const label = cleanText(source.label)
-  const model = cleanText(source.model)
   const baseURLInput = cleanText(source.baseURL)
   const type = cleanText(source.type) || existing?.type || IMAGE_API_TYPE
+  if (!IMAGE_API_TYPES.includes(type)) throw httpError(400, `Unsupported image API type: ${type}.`, 'unsupported_image_type')
+  const model = type === COMFYUI_IMAGE_API_TYPE ? '' : cleanText(source.model)
   if (!label) throw httpError(400, 'Display name is required.', 'missing_label')
-  if (!model) throw httpError(400, 'Model name is required.', 'missing_model')
+  if (!model && type !== COMFYUI_IMAGE_API_TYPE) throw httpError(400, 'Model name is required.', 'missing_model')
   if (!baseURLInput) throw httpError(400, 'Base URL is required.', 'missing_base_url')
   if (label.length > 80) throw httpError(400, 'Display name must be at most 80 characters.', 'label_too_long')
   if (model.length > 200) throw httpError(400, 'Model name must be at most 200 characters.', 'model_too_long')
-  if (!IMAGE_API_TYPES.includes(type)) throw httpError(400, `Unsupported image API type: ${type}.`, 'unsupported_image_type')
   const baseURL = validateBaseURL(baseURLInput)
   const apiKey = typeof source.apiKey === 'string' ? source.apiKey.trim() : ''
   if (/[\r\n]/.test(apiKey)) throw httpError(400, 'API key must not contain line breaks.', 'invalid_api_key')
   const provider = { id: existing?.id ?? '', label, type, baseURL, model }
-  if (type === CUSTOM_IMAGE_API_TYPE) {
-    const authHeader = cleanText(source.authHeader) || 'Authorization'
-    const authPrefix = typeof source.authPrefix === 'string' ? source.authPrefix.trim() : 'Bearer'
+  if (type === CUSTOM_IMAGE_API_TYPE || type === COMFYUI_IMAGE_API_TYPE) {
+    const rawAuthHeader = pick('authHeader')
+    const rawAuthPrefix = pick('authPrefix')
+    const authHeader = cleanText(rawAuthHeader) || 'Authorization'
+    const authPrefix = typeof rawAuthPrefix === 'string' ? rawAuthPrefix.trim() : 'Bearer'
     if (authHeader.length > 100 || !AUTH_HEADER_PATTERN.test(authHeader) || RESERVED_AUTH_HEADERS.has(authHeader.toLowerCase())) {
-      throw httpError(400, 'The authentication header name is not valid for a custom image vendor.', 'invalid_auth_header')
+      throw httpError(400, 'The authentication header name is not valid for this image API.', 'invalid_auth_header')
     }
     if (authPrefix.length > 40 || /[\r\n]/.test(authPrefix)) {
       throw httpError(400, 'The authentication prefix must be at most 40 characters and contain no line breaks.', 'invalid_auth_prefix')
     }
     provider.authHeader = authHeader
     provider.authPrefix = authPrefix
+  }
+  if (type === COMFYUI_IMAGE_API_TYPE) {
+    let workflow
+    try {
+      workflow = parseWorkflowJson(pick('workflow'))
+    } catch (error) {
+      throw imageInputError(error, 'invalid_workflow')
+    }
+    const promptPathRaw = pick('promptPath')
+    if (cleanText(promptPathRaw) === '') {
+      throw httpError(400, 'Prompt injection path is required for a ComfyUI image API.', 'missing_prompt_path')
+    }
+    provider.workflow = typeof pick('workflow') === 'string' ? pick('workflow') : JSON.stringify(workflow)
+    provider.promptPath = workflowPathForSave(workflow, promptPathRaw, 'Prompt injection path', 'invalid_prompt_path', 'prompt_path_not_found')
+    provider.negativePromptPath = workflowPathForSave(
+      workflow, pick('negativePromptPath'), 'Negative prompt path', 'invalid_workflow_path', 'workflow_path_not_found',
+    )
+    provider.imagePath = workflowPathForSave(
+      workflow, pick('imagePath'), 'Reference image workflow path', 'invalid_workflow_path', 'workflow_path_not_found',
+    )
+    provider.maskPath = workflowPathForSave(
+      workflow, pick('maskPath'), 'Mask workflow path', 'invalid_workflow_path', 'workflow_path_not_found',
+    )
+    const outputNodeId = cleanText(pick('outputNodeId'))
+    if (outputNodeId !== '' && !Object.prototype.hasOwnProperty.call(workflow, outputNodeId)) {
+      throw httpError(400, `Output node "${outputNodeId}" does not exist in the workflow.`, 'output_node_not_found')
+    }
+    provider.outputNodeId = outputNodeId
+    try {
+      provider.pollIntervalMs = parsePollIntervalMs(pick('pollIntervalMs'), IMAGE_POLL_DEFAULT_INTERVAL_MS)
+      provider.pollTimeoutMs = parsePollTimeoutMs(pick('pollTimeoutMs'), IMAGE_POLL_DEFAULT_TIMEOUT_MS)
+    } catch (error) {
+      throw imageInputError(error, 'invalid_poll_interval')
+    }
+  } else {
+    const requestFormat = cleanText(pick('requestFormat')) || 'json'
+    if (!IMAGE_REQUEST_FORMATS.includes(requestFormat)) {
+      throw httpError(400, `Unsupported request format: ${requestFormat}.`, 'unsupported_request_format')
+    }
+    provider.requestFormat = requestFormat
+    provider.supportsReferenceImage = readBooleanInput(pick('supportsReferenceImage'), false)
+    provider.async = readBooleanInput(pick('async'), false)
+    provider.pollUrl = cleanText(pick('pollUrl'))
+    if (provider.async && provider.pollUrl === '') {
+      throw httpError(400, 'A poll URL template is required when async polling is enabled.', 'missing_poll_url')
+    }
+    if (provider.pollUrl !== '') {
+      try {
+        validatePollUrlTemplate(provider.pollUrl)
+      } catch (error) {
+        throw imageInputError(error, 'invalid_poll_url')
+      }
+    }
+    try {
+      provider.pollIntervalMs = parsePollIntervalMs(pick('pollIntervalMs'), IMAGE_POLL_DEFAULT_INTERVAL_MS)
+      provider.pollTimeoutMs = parsePollTimeoutMs(pick('pollTimeoutMs'), IMAGE_POLL_DEFAULT_TIMEOUT_MS)
+    } catch (error) {
+      throw imageInputError(error, 'invalid_poll_interval')
+    }
   }
   return {
     provider,
@@ -647,7 +922,7 @@ async function validateRoles(ctx, input, providers) {
   }
   const image = roles.image
   if (!image.providerId && !image.model) return roles
-  if (!image.providerId || !image.model) {
+  if (!image.providerId) {
     throw httpError(400, 'Select an image API model, or clear the image role.', 'image_role_incomplete')
   }
   const provider = providers.find(candidate => candidate.id === image.providerId)
@@ -774,7 +1049,9 @@ async function testImageProvider(ctx, config, id, runtime) {
     }
   } catch (error) {
     addRoleUsage(runtime, undefined, 'image', undefined, { provider: provider.label, model: provider.model })
-    throw httpError(502, redactSecret(errorMessage(error), apiKey), 'image_connection_failed')
+    const wrapped = httpError(502, redactSecret(errorMessage(error), apiKey), 'image_connection_failed')
+    wrapped.stage = typeof error?.stage === 'string' ? error.stage : 'api'
+    throw wrapped
   }
 }
 
@@ -856,6 +1133,16 @@ async function handleApi(ctx, config, runtime, req, res) {
       }
     }
 
+    if (suffix === '/session-mode' && method === 'PUT') {
+      const body = await readJson(req)
+      const sessionId = cleanText(body.sessionId)
+      if (sessionId === '') throw httpError(400, 'sessionId is required.', 'missing_session_id')
+      const mode = cleanText(body.mode)
+      const saved = await saveExecutionMode(ctx, runtime, sessionId, mode)
+      sendJson(res, 200, { ok: true, mode: saved })
+      return
+    }
+
     if (suffix === '/session-state' && method === 'GET') {
       const sessionId = url.searchParams.get('sessionId') ?? ''
       if (sessionId === '') throw httpError(400, 'sessionId is required.', 'missing_session_id')
@@ -867,6 +1154,7 @@ async function handleApi(ctx, config, runtime, req, res) {
       const primary = normalized.roles.primary
       const primaryConfigured = Boolean(primary.provider && primary.model)
       const isVirtual = isVirtualModelSelection(current)
+      const executionMode = await loadExecutionMode(ctx, runtime, sessionId)
       const resumePrompt = primaryConfigured
         && !isVirtual
         && history.usedMultiModel
@@ -881,6 +1169,7 @@ async function handleApi(ctx, config, runtime, req, res) {
         primary: { provider: primary.provider, model: primary.model },
         resumePrompt,
         limits: normalized.limits,
+        executionMode,
       })
       return
     }
@@ -900,6 +1189,7 @@ async function handleApi(ctx, config, runtime, req, res) {
     sendJson(res, typeof error?.status === 'number' ? error.status : 500, {
       error: errorMessage(error),
       code: typeof error?.code === 'string' ? error.code : 'request_failed',
+      ...(typeof error?.stage === 'string' ? { stage: error.stage } : {}),
     })
   }
 }
@@ -1056,12 +1346,15 @@ function delegateTaskTool(ctx, config, runtime) {
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['name'],
-        properties: { name: { type: 'string' } },
+        required: ['name', 'mode'],
+        properties: {
+          name: { type: 'string' },
+          mode: { type: 'string', enum: EXECUTION_MODES },
+        },
       },
       render: (_args, value) => [{
         type: 'text',
-        text: `Started worker ${String(value?.name ?? '')}. Its result will arrive as a later message.`,
+        text: `${executionModeResultPrefix(value?.mode, 'delegate_task')}\nStarted worker ${String(value?.name ?? '')}. Its result will arrive as a later message.`,
       }],
     },
     isConcurrencySafe: () => true,
@@ -1075,6 +1368,7 @@ function delegateTaskTool(ctx, config, runtime) {
       await verifyLlmRoute(ctx, worker, 'execution', exec.signal)
       const parent = exec.agent
       if (parent === undefined) throw new Error('delegate_task requires a calling agent.')
+      const executionMode = await requireExecutionModeAllow(ctx, runtime, parent, 'delegate_task')
       await ensureToolCalling(ctx, runtime, worker, exec.signal, runtime === undefined ? undefined : { stats: runtime.usage, role: 'worker' })
       const provider = ctx.subagents.getProvider('spawn')
       if (provider === undefined) throw new Error('The in-process subagent provider "spawn" is not installed.')
@@ -1099,7 +1393,7 @@ function delegateTaskTool(ctx, config, runtime) {
       }
       const started = await startActivationSerialized(ctx, runtime, spec, parent, [])
       if (runtime !== undefined) runtime.startedChildren.add(started.childId)
-      return { name: started.name }
+      return { name: started.name, mode: executionMode }
     },
   }
 }
@@ -1297,85 +1591,689 @@ function analyzeImageTool(ctx, config, runtime) {
 }
 
 function extractProviderError(body) {
+  const text = typeof body === 'string' ? body : ''
+  const limit = value => {
+    if (typeof value !== 'string') return undefined
+    const trimmed = value.trim()
+    return trimmed === '' ? undefined : trimmed.slice(0, 2_000)
+  }
   try {
-    const parsed = JSON.parse(body)
-    const message = parsed?.error?.message ?? parsed?.message ?? parsed?.error
-    if (typeof message === 'string' && message.trim() !== '') return message.trim().slice(0, 2_000)
+    const parsed = JSON.parse(text)
+    const candidates = [
+      parsed?.error?.message,
+      parsed?.error?.detail,
+      parsed?.message,
+      parsed?.detail,
+      parsed?.details,
+      parsed?.reason,
+      parsed?.fail_reason,
+      parsed?.error_message,
+      parsed?.msg,
+      typeof parsed?.error === 'string' ? parsed.error : undefined,
+    ]
+    for (const candidate of candidates) {
+      const message = limit(candidate)
+      if (message !== undefined) return message
+    }
+    if (parsed?.error !== undefined && parsed?.error !== null && typeof parsed.error === 'object') {
+      const message = limit(JSON.stringify(parsed.error))
+      if (message !== undefined) return message
+    }
   } catch {
     // Fall back to the bounded raw body.
   }
-  return body.trim().slice(0, 2_000)
+  return limit(text) ?? ''
 }
 
-async function requestGeneratedImage(provider, apiKey, args, signal) {
-  const endpoint = imageGenerationEndpoint(provider.baseURL, provider.type)
-  const timeoutSignal = AbortSignal.timeout(IMAGE_TIMEOUT_MS)
-  const requestSignal = typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
-  const requestBody = { model: provider.model, prompt: args.prompt, n: 1 }
-  if (args.size !== '') requestBody.size = args.size
-  const headers = { 'content-type': 'application/json', accept: 'application/json' }
-  if (apiKey !== undefined) {
-    if (provider.type === CUSTOM_IMAGE_API_TYPE) {
-      const headerName = cleanText(provider.authHeader) || 'Authorization'
-      const prefix = typeof provider.authPrefix === 'string' ? provider.authPrefix : 'Bearer'
-      headers[headerName.toLowerCase()] = prefix === '' ? apiKey : `${prefix} ${apiKey}`
-    } else {
-      headers.authorization = `Bearer ${apiKey}`
-    }
+function imageRequestError(stage, message, extra = {}) {
+  const error = new Error(message)
+  error.stage = stage
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined) error[key] = value
   }
+  return error
+}
+
+function describeFetchError(error) {
+  const cause = error?.cause
+  const code = typeof cause?.code === 'string'
+    ? cause.code
+    : (typeof error?.code === 'string' ? error.code : '')
+  const message = errorMessage(cause ?? error)
+  if (message === '' || message === 'fetch failed') {
+    return code === '' ? 'fetch failed' : `fetch failed (${code})`
+  }
+  return code !== '' && !message.includes(code) ? `${message} (${code})` : message
+}
+
+function timeoutLabel(timeoutMs) {
+  return timeoutMs >= 1000 && timeoutMs % 1000 === 0 ? `${timeoutMs / 1000} seconds` : `${Math.round(timeoutMs)} milliseconds`
+}
+
+function combinedImageSignal(signal, timeoutMs = IMAGE_TIMEOUT_MS) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  const requestSignal = typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+  return { timeoutSignal, requestSignal }
+}
+
+function imageAuthHeaders(provider, apiKey) {
+  const headers = {}
+  if (apiKey === undefined) return headers
+  if (provider.type === CUSTOM_IMAGE_API_TYPE || provider.type === COMFYUI_IMAGE_API_TYPE) {
+    const headerName = cleanText(provider.authHeader) || 'Authorization'
+    const prefix = typeof provider.authPrefix === 'string' ? provider.authPrefix : 'Bearer'
+    headers[headerName.toLowerCase()] = prefix === '' ? apiKey : `${prefix} ${apiKey}`
+  } else {
+    headers.authorization = `Bearer ${apiKey}`
+  }
+  return headers
+}
+
+function classifyImageHttpError(status, body, label) {
+  const detail = extractProviderError(body)
+  const suffix = detail === '' ? '' : `: ${detail}`
+  if (status === 401 || status === 403) {
+    return imageRequestError('auth', `${label} authentication failed (HTTP ${status})${suffix}`)
+  }
+  if (status === 404 || status === 405 || status === 415) {
+    return imageRequestError('protocol', `${label} endpoint or protocol mismatch (HTTP ${status})${suffix}`)
+  }
+  if (status === 408) {
+    return imageRequestError('timeout', `${label} returned HTTP 408${suffix}`, { retryable: true })
+  }
+  const retryable = status === 425 || status === 429 || status >= 500
+  return imageRequestError('api', `${label} returned HTTP ${status}${suffix}`, { retryable })
+}
+
+async function fetchImagePayload(url, options, signal, label, timeoutMs = IMAGE_TIMEOUT_MS) {
+  const { timeoutSignal, requestSignal } = combinedImageSignal(signal, timeoutMs)
   let response
   try {
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(requestBody),
-      signal: requestSignal,
-    })
+    response = await fetch(url, { ...options, signal: requestSignal })
   } catch (error) {
-    if (signal.aborted) throw error
-    if (timeoutSignal.aborted) throw new Error(`Image API request timed out after ${IMAGE_TIMEOUT_MS / 1000} seconds.`)
-    throw new Error(`Image API request failed: ${errorMessage(error)}`)
+    if (signal?.aborted) throw error
+    if (timeoutSignal.aborted) {
+      throw imageRequestError('timeout', `${label} request timed out after ${timeoutLabel(timeoutMs)}.`, { retryable: true })
+    }
+    throw imageRequestError('network', `${label} request failed: ${describeFetchError(error)}`, { retryable: true })
   }
-  const rawBody = await response.text()
   if (!response.ok) {
-    const detail = extractProviderError(rawBody)
-    throw new Error(`Image API returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`)
+    let body = ''
+    try {
+      body = await response.text()
+    } catch {
+      body = ''
+    }
+    throw classifyImageHttpError(response.status, body, label)
   }
+  const contentType = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
+  const declaredLength = Number(response.headers.get('content-length') ?? '0')
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_GENERATED_IMAGE_RESPONSE_BYTES) {
+    throw imageRequestError('format', `${label} response exceeds the 128 MiB limit.`)
+  }
+  let buffer
+  try {
+    buffer = Buffer.from(await response.arrayBuffer())
+  } catch (error) {
+    if (signal?.aborted) throw error
+    if (timeoutSignal.aborted) {
+      throw imageRequestError('timeout', `${label} request timed out after ${timeoutLabel(timeoutMs)}.`, { retryable: true })
+    }
+    throw imageRequestError('network', `${label} response could not be read: ${describeFetchError(error)}`, { retryable: true })
+  }
+  if (buffer.length > MAX_GENERATED_IMAGE_RESPONSE_BYTES) {
+    throw imageRequestError('format', `${label} response exceeds the 128 MiB limit.`)
+  }
+  const directMediaType = detectImageMediaType(buffer)
+  if (directMediaType !== undefined) {
+    if (buffer.length > MAX_GENERATED_IMAGE_BYTES) {
+      throw imageRequestError('format', `${label} returned an image larger than the 64 MiB limit.`)
+    }
+    return { bytes: buffer, mediaType: directMediaType }
+  }
+  const text = buffer.toString('utf8')
+  const trimmed = text.trim()
+  if (trimmed === '') throw imageRequestError('format', `${label} returned an empty response.`)
   let payload
   try {
-    payload = JSON.parse(rawBody)
+    payload = JSON.parse(trimmed)
   } catch {
-    throw new Error('Image API returned a non-JSON response.')
+    const snippet = trimmed.replace(/\s+/g, ' ').slice(0, 500)
+    throw imageRequestError(
+      'protocol',
+      `${label} returned a non-JSON response${contentType === '' ? '' : ` (content-type: ${contentType})`}: ${snippet}`,
+    )
   }
-  const first = Array.isArray(payload?.data) ? payload.data[0] : undefined
-  if (first === undefined || first === null) throw new Error('Image API returned no image in data[0].')
-  let bytes
-  if (typeof first.b64_json === 'string' && first.b64_json !== '') {
-    const encoded = first.b64_json.replace(/^data:[^,]+,/, '')
-    bytes = Buffer.from(encoded, 'base64')
-  } else if (typeof first.url === 'string' && first.url !== '') {
-    let imageResponse
-    try {
-      imageResponse = await fetch(first.url, { signal: requestSignal })
-    } catch (error) {
-      throw new Error(`Could not download the generated image URL: ${errorMessage(error)}`)
-    }
-    if (!imageResponse.ok) throw new Error(`Generated image URL returned HTTP ${imageResponse.status}.`)
-    const length = Number(imageResponse.headers.get('content-length') ?? '0')
-    if (Number.isFinite(length) && length > MAX_GENERATED_IMAGE_BYTES) throw new Error('Generated image download exceeds the 64 MiB limit.')
-    bytes = Buffer.from(await imageResponse.arrayBuffer())
-  } else {
-    throw new Error('Image API returned neither b64_json nor url.')
+  return { payload, text: trimmed }
+}
+
+function checkedGeneratedImage(bytes, label) {
+  if (bytes.length === 0) throw imageRequestError('format', `${label} returned empty image data.`)
+  if (bytes.length > MAX_GENERATED_IMAGE_BYTES) {
+    throw imageRequestError('format', `${label} exceeds the 64 MiB limit.`)
   }
-  if (bytes.length === 0) throw new Error('Image API returned empty image data.')
-  if (bytes.length > MAX_GENERATED_IMAGE_BYTES) throw new Error('Generated image exceeds the 64 MiB limit.')
   const mediaType = detectImageMediaType(bytes)
-  if (mediaType === undefined) throw new Error('Image API returned bytes that are not PNG, JPEG, WebP, or GIF.')
-  const usage = payload?.usage !== null && typeof payload?.usage === 'object'
+  if (mediaType === undefined) {
+    throw imageRequestError('format', `${label} returned bytes that are not PNG, JPEG, WebP, or GIF.`)
+  }
+  return { bytes, mediaType }
+}
+
+async function downloadGeneratedImageURL(url, signal) {
+  const { timeoutSignal, requestSignal } = combinedImageSignal(signal)
+  let response
+  try {
+    response = await fetch(url, { headers: { accept: 'image/*' }, signal: requestSignal })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    if (timeoutSignal.aborted) {
+      throw imageRequestError('timeout', `Downloading the generated image timed out after ${IMAGE_TIMEOUT_MS / 1000} seconds.`, { retryable: true })
+    }
+    throw imageRequestError('download', `Could not download the generated image URL: ${describeFetchError(error)}`, { retryable: true })
+  }
+  if (!response.ok) {
+    throw imageRequestError('download', `Generated image URL returned HTTP ${response.status}.`)
+  }
+  const declaredLength = Number(response.headers.get('content-length') ?? '0')
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_GENERATED_IMAGE_BYTES) {
+    throw imageRequestError('format', 'Generated image download exceeds the 64 MiB limit.')
+  }
+  let bytes
+  try {
+    bytes = Buffer.from(await response.arrayBuffer())
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw imageRequestError('download', `Could not download the generated image URL: ${describeFetchError(error)}`, { retryable: true })
+  }
+  return checkedGeneratedImage(bytes, 'Generated image')
+}
+
+function payloadUsage(payload) {
+  return payload?.usage !== null && typeof payload?.usage === 'object'
     && (Number.isFinite(Number(payload.usage.inputTokens)) || Number.isFinite(Number(payload.usage.outputTokens)))
     ? payload.usage
     : undefined
-  return { bytes, mediaType, ...(usage === undefined ? {} : { usage }) }
+}
+
+const IMAGE_PAYLOAD_KEYS = [
+  'data', 'output', 'outputs', 'result', 'results', 'artifacts', 'files', 'generated_images', 'generatedImages', 'response',
+  'b64_json', 'base64', 'image_base64', 'imageBase64', 'images', 'image_urls', 'imageUrls', 'image', 'image_url', 'imageUrl',
+  'url', 'urls',
+]
+
+function imageCandidateStrings(payload) {
+  const out = []
+  const seen = new Set()
+  const visit = (node, depth) => {
+    if (node === null || node === undefined || depth > 8 || out.length >= 32) return
+    if (typeof node === 'string') {
+      const text = node.trim()
+      if (text !== '' && !seen.has(text)) {
+        seen.add(text)
+        out.push(text)
+      }
+      return
+    }
+    if (typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const item of node.slice(0, 16)) visit(item, depth + 1)
+      return
+    }
+    for (const key of IMAGE_PAYLOAD_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(node, key)) visit(node[key], depth + 1)
+    }
+  }
+  visit(payload, 0)
+  return out
+}
+
+function imageFromBase64(text, label = 'Image API') {
+  const compact = text.replace(/\s+/g, '')
+  if (compact.length < 8) return undefined
+  if (compact.length > Math.ceil(MAX_GENERATED_IMAGE_BYTES / 3) * 4 + 16) {
+    throw imageRequestError('format', `${label} image data exceeds the 64 MiB limit.`)
+  }
+  if (!/^[A-Za-z0-9+/=_-]+$/.test(compact)) return undefined
+  const bytes = Buffer.from(compact, 'base64')
+  if (bytes.length === 0) return undefined
+  const mediaType = detectImageMediaType(bytes)
+  if (mediaType === undefined) return undefined
+  if (bytes.length > MAX_GENERATED_IMAGE_BYTES) {
+    throw imageRequestError('format', `${label} image exceeds the 64 MiB limit.`)
+  }
+  return { bytes, mediaType }
+}
+
+async function imageFromCandidate(raw, signal) {
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  if (text === '') return undefined
+  if (/^data:/i.test(text)) {
+    const match = /^data:[^,]*;base64,([\s\S]+)$/i.exec(text)
+    return match === null ? undefined : imageFromBase64(match[1])
+  }
+  if (/^https?:\/\//i.test(text) || text.startsWith('//')) {
+    return await downloadGeneratedImageURL(text.startsWith('//') ? `https:${text}` : text, signal)
+  }
+  return imageFromBase64(text)
+}
+
+async function findImageInPayload(payload, signal) {
+  const candidates = imageCandidateStrings(payload)
+  let lastError
+  for (const candidate of candidates) {
+    try {
+      const image = await imageFromCandidate(candidate, signal)
+      if (image !== undefined) return image
+    } catch (error) {
+      if (signal?.aborted) throw error
+      lastError = error
+    }
+  }
+  if (lastError !== undefined) throw lastError
+  throw imageRequestError(
+    'format',
+    'The image API returned JSON but no recognizable image was found. Supported fields include data[0].b64_json, data[0].url, data[0].image, images[0], and image values inside output or result arrays.',
+  )
+}
+
+function scalarText(value) {
+  if (typeof value === 'string' && value.trim() !== '') return value.trim()
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return undefined
+}
+
+function findFieldDeep(root, keys, maxDepth) {
+  const queue = [{ value: root, depth: 0 }]
+  let visited = 0
+  while (queue.length > 0 && visited < 250) {
+    const { value, depth } = queue.shift()
+    if (value === null || value === undefined || typeof value !== 'object') continue
+    visited += 1
+    if (!Array.isArray(value)) {
+      for (const key of keys) {
+        if (!Object.prototype.hasOwnProperty.call(value, key)) continue
+        const found = scalarText(value[key])
+        if (found !== undefined) return found
+      }
+    }
+    if (depth >= maxDepth) continue
+    const children = Array.isArray(value) ? value.slice(0, 16) : Object.values(value).slice(0, 32)
+    for (const child of children) {
+      if (child !== null && typeof child === 'object') queue.push({ value: child, depth: depth + 1 })
+    }
+  }
+  return undefined
+}
+
+const TASK_ID_KEYS = [
+  'task_id', 'taskId', 'taskID', 'job_id', 'jobId', 'request_id', 'requestId',
+  'image_id', 'imageId', 'generation_id', 'generationId',
+]
+const TASK_SUCCESS_STATUSES = new Set(['success', 'succeeded', 'successful', 'complete', 'completed', 'done', 'finished', 'ready', 'ok'])
+const TASK_FAILURE_STATUSES = new Set([
+  'failure', 'failed', 'fail', 'error', 'errored', 'canceled', 'cancelled', 'rejected', 'expired', 'timeout', 'timed_out', 'timedout',
+])
+const TASK_PENDING_STATUSES = new Set([
+  'pending', 'queued', 'queueing', 'running', 'processing', 'in_progress', 'in-progress', 'starting', 'started',
+  'submitted', 'created', 'waiting', 'generating', 'active',
+])
+
+function extractTaskId(payload) {
+  return findFieldDeep(payload, TASK_ID_KEYS, 4) ?? findFieldDeep(payload, ['id'], 2)
+}
+
+function taskStatusInfo(payload) {
+  const label = findFieldDeep(payload, ['status', 'state', 'task_status', 'taskStatus', 'phase'], 3)
+  if (label === undefined) return { state: 'unknown', label: '' }
+  const normalized = label.toLowerCase().replace(/\s+/g, '_')
+  if (TASK_SUCCESS_STATUSES.has(normalized)) return { state: 'success', label }
+  if (TASK_FAILURE_STATUSES.has(normalized)) return { state: 'failure', label }
+  if (TASK_PENDING_STATUSES.has(normalized)) return { state: 'pending', label }
+  return { state: 'unknown', label }
+}
+
+function imageDataUrl(image) {
+  return `data:${image.mediaType};base64,${image.bytes.toString('base64')}`
+}
+
+function genericJsonBody(provider, args) {
+  const body = { model: provider.model, prompt: args.prompt, n: 1 }
+  if (args.size !== '') body.size = args.size
+  if (args.reference !== undefined) body.image = imageDataUrl(args.reference)
+  if (args.mask !== undefined) body.mask = imageDataUrl(args.mask)
+  return body
+}
+
+function genericFormBody(provider, args) {
+  const form = new FormData()
+  form.append('model', provider.model)
+  form.append('prompt', args.prompt)
+  form.append('n', '1')
+  if (args.size !== '') form.append('size', args.size)
+  if (args.reference !== undefined) {
+    form.append('image', new Blob([args.reference.bytes], { type: args.reference.mediaType }), args.reference.filename)
+  }
+  if (args.mask !== undefined) {
+    form.append('mask', new Blob([args.mask.bytes], { type: args.mask.mediaType }), args.mask.filename)
+  }
+  return form
+}
+
+async function requestGenericImage(provider, apiKey, args, signal) {
+  const endpoint = imageGenerationEndpoint(provider.baseURL, provider.type)
+  const headers = { accept: 'application/json', ...imageAuthHeaders(provider, apiKey) }
+  let body
+  if (provider.requestFormat === 'multipart') {
+    body = genericFormBody(provider, args)
+  } else {
+    headers['content-type'] = 'application/json'
+    body = JSON.stringify(genericJsonBody(provider, args))
+  }
+  const response = await fetchImagePayload(endpoint, { method: 'POST', headers, body }, signal, 'Image API')
+  if (response.bytes !== undefined) return response
+  const payload = response.payload
+  if (provider.async !== true) {
+    const image = await findImageInPayload(payload, signal)
+    const usage = payloadUsage(payload)
+    return { ...image, ...(usage === undefined ? {} : { usage }) }
+  }
+  let submitImage
+  let submitError
+  try {
+    submitImage = await findImageInPayload(payload, signal)
+  } catch (error) {
+    if (signal?.aborted) throw error
+    submitError = error
+  }
+  if (submitImage !== undefined) {
+    const usage = payloadUsage(payload)
+    return { ...submitImage, ...(usage === undefined ? {} : { usage }) }
+  }
+  const taskId = extractTaskId(payload)
+  if (taskId === undefined) {
+    if (submitError !== undefined) throw submitError
+    throw imageRequestError(
+      'format',
+      'The async image API returned neither an image nor a task id. Use a task_id, taskId, or id field in the submit response.',
+    )
+  }
+  const pollUrl = typeof provider.pollUrl === 'string' && provider.pollUrl !== ''
+    ? provider.pollUrl.replaceAll('{taskId}', encodeURIComponent(taskId))
+    : ''
+  if (pollUrl === '') throw imageRequestError('config', 'No poll URL template is configured for this async image API.')
+  const interval = provider.pollIntervalMs ?? IMAGE_POLL_DEFAULT_INTERVAL_MS
+  const timeoutMs = provider.pollTimeoutMs ?? IMAGE_POLL_DEFAULT_TIMEOUT_MS
+  const deadline = Date.now() + timeoutMs
+  let lastStatus = ''
+  for (;;) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    await sleep(Math.min(interval, remaining), signal)
+    if (Date.now() >= deadline) break
+    let pollResponse
+    try {
+      pollResponse = await fetchImagePayload(pollUrl, {
+        method: 'GET',
+        headers: { accept: 'application/json', ...imageAuthHeaders(provider, apiKey) },
+      }, signal, 'Image API poll', Math.max(1, deadline - Date.now()))
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (error?.stage === 'network' || error?.stage === 'timeout' || error?.retryable === true) continue
+      throw error
+    }
+    if (pollResponse.bytes !== undefined) return pollResponse
+    const pollPayload = pollResponse.payload
+    const status = taskStatusInfo(pollPayload)
+    if (status.label !== '') lastStatus = status.label
+    if (status.state === 'failure') {
+      const detail = extractProviderError(JSON.stringify(pollPayload))
+      throw imageRequestError(
+        'api',
+        `The image task ${taskId} failed with status "${status.label}"${detail === '' ? '' : `: ${detail}`}`,
+      )
+    }
+    if (status.state === 'success' || status.state === 'unknown') {
+      try {
+        const image = await findImageInPayload(pollPayload, signal)
+        const usage = payloadUsage(pollPayload)
+        return { ...image, ...(usage === undefined ? {} : { usage }) }
+      } catch (error) {
+        if (signal?.aborted) throw error
+        if (status.state === 'success') {
+          throw imageRequestError('format', `The image task ${taskId} finished, but its result contained no recognizable image: ${errorMessage(error)}`)
+        }
+      }
+    }
+  }
+  throw imageRequestError(
+    'timeout',
+    `The image task ${taskId} did not finish within ${timeoutMs / 1000} seconds${lastStatus === '' ? '' : ` (last status: ${lastStatus})`}.`,
+  )
+}
+
+function comfyHeaders(provider, apiKey, json) {
+  const headers = { accept: 'application/json', ...imageAuthHeaders(provider, apiKey) }
+  if (json) headers['content-type'] = 'application/json'
+  return headers
+}
+
+function comfyWorkflowForRequest(provider) {
+  try {
+    return parseWorkflowJson(provider.workflow)
+  } catch (error) {
+    throw imageRequestError('config', errorMessage(error))
+  }
+}
+
+function workflowPathSegmentsForRequest(workflow, raw, label, required) {
+  const text = cleanText(raw)
+  if (text === '') {
+    if (required) throw imageRequestError('config', `${label} is not configured for this ComfyUI image API.`)
+    return undefined
+  }
+  let segments
+  try {
+    segments = jsonPathSegments(text)
+  } catch (error) {
+    throw imageRequestError('config', `${label} is invalid: ${errorMessage(error)}`)
+  }
+  if (!findWorkflowPath(workflow, segments).found) {
+    throw imageRequestError('config', `${label} "${text}" does not exist in the workflow.`)
+  }
+  return segments
+}
+
+async function comfyUploadImage(base, provider, apiKey, image, signal) {
+  const form = new FormData()
+  form.append('image', new Blob([image.bytes], { type: image.mediaType }), image.filename)
+  form.append('overwrite', 'true')
+  const result = await fetchImagePayload(`${base}/upload/image`, {
+    method: 'POST',
+    headers: { accept: 'application/json', ...imageAuthHeaders(provider, apiKey) },
+    body: form,
+  }, signal, 'ComfyUI upload')
+  if (result.bytes !== undefined) {
+    throw imageRequestError('format', 'ComfyUI /upload/image returned an image instead of an uploaded file name.')
+  }
+  const name = scalarText(result.payload?.name)
+  if (name === undefined) {
+    throw imageRequestError('format', 'ComfyUI /upload/image did not return the uploaded file name.')
+  }
+  const subfolder = scalarText(result.payload?.subfolder)
+  return subfolder === undefined ? name : `${subfolder}/${name}`
+}
+
+function comfyImageEntry(nodeOutput) {
+  if (nodeOutput === null || nodeOutput === undefined || typeof nodeOutput !== 'object') return undefined
+  const images = Array.isArray(nodeOutput.images) ? nodeOutput.images : []
+  for (const item of images) {
+    if (item === null || item === undefined || typeof item !== 'object') continue
+    const filename = scalarText(item.filename)
+    if (filename !== undefined) {
+      return {
+        filename,
+        subfolder: scalarText(item.subfolder) ?? '',
+        type: scalarText(item.type) ?? 'output',
+      }
+    }
+    const url = scalarText(item.url)
+    if (url !== undefined) return { url }
+  }
+  return undefined
+}
+
+function comfyOutputImage(outputs, nodeId) {
+  if (outputs === null || outputs === undefined || typeof outputs !== 'object') return undefined
+  if (nodeId !== '') return comfyImageEntry(outputs[nodeId])
+  for (const nodeOutput of Object.values(outputs)) {
+    const image = comfyImageEntry(nodeOutput)
+    if (image !== undefined) return image
+  }
+  return undefined
+}
+
+function comfyStatusFailure(status) {
+  const messages = Array.isArray(status?.messages) ? status.messages : []
+  for (const item of messages) {
+    let kind
+    let data
+    if (Array.isArray(item)) {
+      kind = item[0]
+      data = item[1]
+    } else if (item !== null && item !== undefined && typeof item === 'object') {
+      kind = item.type
+      data = item.data
+    }
+    if (kind !== 'execution_error' && kind !== 'execution_interrupted') continue
+    const detail = extractProviderError(JSON.stringify(data ?? {}))
+    if (detail !== '') return detail
+  }
+  return 'The workflow reported an execution error.'
+}
+
+async function requestComfyImage(provider, apiKey, args, signal) {
+  const base = provider.baseURL.replace(/\/+$/, '')
+  const workflow = comfyWorkflowForRequest(provider)
+  const promptSegments = workflowPathSegmentsForRequest(workflow, provider.promptPath, 'Prompt injection path', true)
+  setWorkflowPath(workflow, promptSegments, args.prompt)
+  if (args.negativePrompt !== '') {
+    const negativeSegments = workflowPathSegmentsForRequest(workflow, provider.negativePromptPath, 'Negative prompt path', true)
+    setWorkflowPath(workflow, negativeSegments, args.negativePrompt)
+  }
+  if (args.reference !== undefined) {
+    const imageSegments = workflowPathSegmentsForRequest(workflow, provider.imagePath, 'Reference image workflow path', true)
+    const uploaded = await comfyUploadImage(base, provider, apiKey, args.reference, signal)
+    setWorkflowPath(workflow, imageSegments, uploaded)
+  }
+  if (args.mask !== undefined) {
+    const maskSegments = workflowPathSegmentsForRequest(workflow, provider.maskPath, 'Mask workflow path', true)
+    const uploaded = await comfyUploadImage(base, provider, apiKey, args.mask, signal)
+    setWorkflowPath(workflow, maskSegments, uploaded)
+  }
+  const submit = await fetchImagePayload(`${base}/prompt`, {
+    method: 'POST',
+    headers: comfyHeaders(provider, apiKey, true),
+    body: JSON.stringify({ prompt: workflow, client_id: randomUUID() }),
+  }, signal, 'ComfyUI')
+  if (submit.bytes !== undefined) return submit
+  const promptId = scalarText(submit.payload?.prompt_id)
+  if (promptId === undefined) {
+    const detail = extractProviderError(JSON.stringify(submit.payload))
+    throw imageRequestError('format', `ComfyUI /prompt did not return a prompt_id${detail === '' ? '' : `: ${detail}`}`)
+  }
+  const interval = provider.pollIntervalMs ?? IMAGE_POLL_DEFAULT_INTERVAL_MS
+  const timeoutMs = provider.pollTimeoutMs ?? IMAGE_POLL_DEFAULT_TIMEOUT_MS
+  const deadline = Date.now() + timeoutMs
+  let lastStatus = ''
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now()
+    await sleep(Math.min(interval, remaining), signal)
+    if (Date.now() >= deadline) break
+    let history
+    try {
+      history = await fetchImagePayload(`${base}/history/${encodeURIComponent(promptId)}`, {
+        method: 'GET',
+        headers: comfyHeaders(provider, apiKey, false),
+      }, signal, 'ComfyUI history', Math.max(1, deadline - Date.now()))
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (error?.stage === 'network' || error?.stage === 'timeout' || error?.retryable === true) continue
+      throw error
+    }
+    if (history.bytes !== undefined) {
+      throw imageRequestError('format', 'ComfyUI /history returned an image instead of workflow history.')
+    }
+    const payload = history.payload
+    if (payload === null || payload === undefined || typeof payload !== 'object' || Array.isArray(payload)) continue
+    const entries = Object.keys(payload)
+    const entry = payload[promptId] ?? (entries.length === 1 ? payload[entries[0]] : undefined)
+    if (entry === null || entry === undefined || typeof entry !== 'object') continue
+    const status = entry.status !== null && typeof entry.status === 'object' ? entry.status : undefined
+    if (status !== undefined) {
+      if (typeof status.status_str === 'string' && status.status_str !== '') lastStatus = status.status_str
+      if (status.status_str === 'error') {
+        throw imageRequestError('api', `ComfyUI workflow failed: ${comfyStatusFailure(status)}`)
+      }
+    }
+    const image = comfyOutputImage(entry.outputs, provider.outputNodeId)
+    if (image === undefined) {
+      if (status?.completed === true) {
+        throw imageRequestError(
+          'format',
+          provider.outputNodeId === ''
+            ? 'The ComfyUI workflow completed but produced no image outputs.'
+            : `The ComfyUI workflow completed but output node "${provider.outputNodeId}" produced no image.`,
+        )
+      }
+      continue
+    }
+    if (image.url !== undefined) return await downloadGeneratedImageURL(image.url, signal)
+    const params = new URLSearchParams({ filename: image.filename, type: image.type })
+    if (image.subfolder !== '') params.set('subfolder', image.subfolder)
+    const download = await fetchImagePayload(`${base}/view?${params.toString()}`, {
+      method: 'GET',
+      headers: { accept: 'image/*', ...imageAuthHeaders(provider, apiKey) },
+    }, signal, 'ComfyUI image', Math.max(1, deadline - Date.now()))
+    if (download.bytes !== undefined) return download
+    throw imageRequestError('format', 'ComfyUI /view did not return an image.')
+  }
+  throw imageRequestError(
+    'timeout',
+    `The ComfyUI workflow ${promptId} did not finish within ${timeoutMs / 1000} seconds${lastStatus === '' ? '' : ` (last status: ${lastStatus})`}.`,
+  )
+}
+
+async function requestGeneratedImage(provider, apiKey, args, signal) {
+  const normalized = {
+    prompt: args.prompt,
+    size: typeof args.size === 'string' ? args.size : '',
+    negativePrompt: typeof args.negativePrompt === 'string' ? args.negativePrompt : '',
+    reference: args.reference,
+    mask: args.mask,
+  }
+  if (provider.type === COMFYUI_IMAGE_API_TYPE) return requestComfyImage(provider, apiKey, normalized, signal)
+  return requestGenericImage(provider, apiKey, normalized, signal)
+}
+
+async function readWorkspaceImageFile(cwd, rawPath, argumentName) {
+  const absolute = resolveWorkspacePath(cwd, rawPath)
+  let stats
+  try {
+    stats = await fs.stat(absolute)
+  } catch {
+    throw new Error(`${argumentName} "${rawPath}" could not be read.`)
+  }
+  if (!stats.isFile()) throw new Error(`${argumentName} "${rawPath}" is not a file.`)
+  if (stats.size > MAX_ANALYZE_IMAGE_BYTES) throw new Error(`${argumentName} must be at most 64 MiB.`)
+  let bytes
+  try {
+    bytes = await fs.readFile(absolute)
+  } catch {
+    throw new Error(`${argumentName} "${rawPath}" could not be read.`)
+  }
+  const mediaType = detectImageMediaType(bytes)
+  if (mediaType === undefined) throw new Error(`${argumentName} must be a PNG, JPEG, WebP, or GIF image.`)
+  return { bytes, mediaType, filename: path.basename(absolute) }
 }
 
 function generateImageTool(ctx, config, runtime) {
@@ -1383,7 +2281,8 @@ function generateImageTool(ctx, config, runtime) {
     name: 'generate_image',
     description:
       'Generate one image through the image API assigned in Settings → Models → Model roles and save it inside the current workspace. '
-      + 'Supports OpenAI Images (POST /images/generations under the Base URL) and custom vendors (the exact configured endpoint). Both require a JSON response containing data[0].b64_json or data[0].url. '
+      + 'Supports OpenAI Images endpoints, custom vendors (exact endpoint with JSON or multipart requests and optional async task polling), and ComfyUI workflow APIs. '
+      + 'Accepts common response shapes such as data[0].b64_json, data[0].url, data[0].image, images[0], output arrays, or a direct image response. '
       + 'Returns the saved workspace-relative path, media type, and byte count; it does not return image bytes.',
     parameters: {
       type: 'object',
@@ -1401,6 +2300,18 @@ function generateImageTool(ctx, config, runtime) {
         size: {
           type: 'string',
           description: 'Optional provider-supported size such as 1024x1024. Omit to use the provider default.',
+        },
+        negative_prompt: {
+          type: 'string',
+          description: 'ComfyUI only: optional negative prompt injected into the configured negative prompt workflow path.',
+        },
+        reference_image: {
+          type: 'string',
+          description: 'Optional workspace-relative reference image for image-to-image. The image API must declare reference image support, or configure a ComfyUI reference image workflow path.',
+        },
+        mask: {
+          type: 'string',
+          description: 'Optional workspace-relative mask image for inpainting. Requires reference_image and provider support.',
         },
       },
     },
@@ -1425,21 +2336,45 @@ function generateImageTool(ctx, config, runtime) {
       const prompt = cleanText(args.prompt)
       const filename = cleanText(args.filename)
       const size = cleanText(args.size)
+      const negativePrompt = cleanText(args.negative_prompt)
+      const referenceImage = cleanText(args.reference_image)
+      const maskImage = cleanText(args.mask)
       if (!prompt) throw new Error('generate_image requires a non-empty prompt.')
       if (size.length > 40) throw new Error('size must be at most 40 characters.')
+      if (negativePrompt.length > 8_000) throw new Error('negative_prompt must be at most 8000 characters.')
+      if (maskImage !== '' && referenceImage === '') throw new Error('mask requires reference_image.')
       const normalized = normalizeConfig(config)
       const selected = normalized.roles.image
-      if (!selected.providerId || !selected.model) {
+      if (!selected.providerId) {
         throw new Error('No image model is configured. Open Settings → Models → Model roles and choose or add an image API.')
       }
       const provider = normalized.imageProviders.find(candidate => candidate.id === selected.providerId)
       if (provider === undefined) throw new Error('The selected image API no longer exists. Choose it again in Settings → Models → Model roles.')
       if (selected.model !== provider.model) throw new Error('The selected image model is stale. Choose it again in Settings → Models → Model roles.')
+      const isComfy = provider.type === COMFYUI_IMAGE_API_TYPE
+      if (negativePrompt !== '') {
+        if (!isComfy) throw new Error('negative_prompt is only supported by ComfyUI image APIs.')
+        if (cleanText(provider.negativePromptPath) === '') {
+          throw new Error('This ComfyUI image API has no negative prompt path configured. Add one in Settings → Models → Model roles.')
+        }
+      }
+      if (isComfy) {
+        if (referenceImage !== '' && cleanText(provider.imagePath) === '') {
+          throw new Error('This ComfyUI image API has no reference image workflow path configured. Add one in Settings → Models → Model roles.')
+        }
+        if (maskImage !== '' && cleanText(provider.maskPath) === '') {
+          throw new Error('This ComfyUI image API has no mask workflow path configured. Add one in Settings → Models → Model roles.')
+        }
+      } else if ((referenceImage !== '' || maskImage !== '') && provider.supportsReferenceImage !== true) {
+        throw new Error('This image API does not declare reference image support. Enable it in Settings → Models → Model roles.')
+      }
       const cwd = await workspaceRoot(ctx, exec.agent, exec.signal)
+      const reference = referenceImage === '' ? undefined : await readWorkspaceImageFile(cwd, referenceImage, 'reference_image')
+      const mask = maskImage === '' ? undefined : await readWorkspaceImageFile(cwd, maskImage, 'mask')
       const apiKey = await storedApiKey(ctx.credentials, provider.id)
       let generated
       try {
-        generated = await requestGeneratedImage(provider, apiKey, { prompt, size }, exec.signal)
+        generated = await requestGeneratedImage(provider, apiKey, { prompt, size, negativePrompt, reference, mask }, exec.signal)
       } catch (error) {
         addRoleUsage(runtime, exec.agent, 'image', undefined, { provider: provider.label, model: provider.model })
         throw error
@@ -1567,8 +2502,9 @@ const USAGE_SUMMARY_SCHEMA = {
 const BATCH_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['summary', 'results', 'retryableTasks', 'usage'],
+  required: ['mode', 'summary', 'results', 'retryableTasks', 'usage'],
   properties: {
+    mode: { type: 'string', enum: EXECUTION_MODES },
     summary: { type: 'string' },
     results: { type: 'array', items: BATCH_TASK_RESULT_SCHEMA },
     retryableTasks: { type: 'array', items: { type: 'string' } },
@@ -1579,8 +2515,9 @@ const BATCH_OUTPUT_SCHEMA = {
 const MISSION_OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['status', 'answer', 'results', 'usage'],
+  required: ['mode', 'status', 'answer', 'results', 'usage'],
   properties: {
+    mode: { type: 'string', enum: EXECUTION_MODES },
     status: { type: 'string', enum: ['completed', 'partial', 'failed'] },
     answer: { type: 'string' },
     results: { type: 'array', items: BATCH_TASK_RESULT_SCHEMA },
@@ -2037,7 +2974,10 @@ function boundedJsonText(value, limit = 24_000) {
 }
 
 function renderBatchValue(value) {
-  return [{ type: 'text', text: boundedJsonText(value) }]
+  return [{
+    type: 'text',
+    text: `${executionModeResultPrefix(value?.mode, 'delegate_tasks')}\n${boundedJsonText(value)}`,
+  }]
 }
 
 function delegateTasksTool(ctx, config, runtime) {
@@ -2065,7 +3005,7 @@ function delegateTasksTool(ctx, config, runtime) {
               id: { type: 'string', description: 'Short unique task id used by depends_on and in results.' },
               description: { type: 'string', description: 'Short label for the task.' },
               prompt: { type: 'string', description: 'Self-contained task brief with goal, context, relevant paths, constraints, and verification.' },
-              depends_on: { type: 'array', items: { type: 'string' }, description: 'Task ids that must complete successfully before this task starts.' },
+              depends_on: { type: 'array', items: { type: 'string' }, description: 'Task ids that must complete successfully before this task starts; use an empty array when there are no dependencies. In batch delegation mode, list depends_on for every task before calling this tool.' },
               timeout_ms: { type: 'integer', description: `Per-task timeout in ms; defaults to the configured task timeout. Clamped to ${TASK_MIN_TIMEOUT_MS}-${TASK_MAX_TIMEOUT_MS}.` },
               needs_vision: { type: 'boolean', description: 'When true, this worker may call analyze_image. Requires a configured vision model.' },
               needs_image_gen: { type: 'boolean', description: 'When true, this worker may call generate_image. Requires a configured image API.' },
@@ -2083,6 +3023,7 @@ function delegateTasksTool(ctx, config, runtime) {
       const args = requireArgumentObject(raw)
       const parent = exec.agent
       if (parent === undefined) throw new Error('delegate_tasks requires a calling agent.')
+      const executionMode = await requireExecutionModeAllow(ctx, runtime, parent, 'delegate_tasks')
       const normalized = normalizeConfig(config)
       const worker = normalized.roles.worker
       const limits = normalized.limits
@@ -2109,6 +3050,7 @@ function delegateTasksTool(ctx, config, runtime) {
       )
       const results = tasks.map(task => resultsMap.get(task.id))
       return {
+        mode: executionMode,
         summary: summarizeTaskResults(results),
         results,
         retryableTasks: results
@@ -2230,7 +3172,7 @@ function runMissionTool(ctx, config, runtime) {
           : ''
         return [{
           type: 'text',
-          text: `${String(value.answer ?? '')}${usage}\n\n---\nTask results:\n${tail}`.slice(0, 36_000),
+          text: `${executionModeResultPrefix(value?.mode, 'run_mission')}\n${String(value.answer ?? '')}${usage}\n\n---\nTask results:\n${tail}`.slice(0, 36_000),
         }]
       },
     },
@@ -2238,6 +3180,7 @@ function runMissionTool(ctx, config, runtime) {
       const args = requireArgumentObject(raw)
       const parent = exec.agent
       if (parent === undefined) throw new Error('run_mission requires a calling agent.')
+      const executionMode = await requireExecutionModeAllow(ctx, runtime, parent, 'run_mission')
       const goal = cleanText(args.goal)
       if (goal === '') throw new Error('run_mission requires a non-empty goal.')
       if (goal.length > MISSION_MAX_GOAL_LENGTH) throw new Error(`run_mission goal is limited to ${MISSION_MAX_GOAL_LENGTH} characters.`)
@@ -2292,9 +3235,153 @@ function runMissionTool(ctx, config, runtime) {
         answer = `${fallbackMissionAnswer(goal, results)}\n\nFinal synthesis failed: ${errorMessage(error)}`
       }
       if (!answer.trim()) answer = fallbackMissionAnswer(goal, results)
-      return { status, answer: answer.slice(0, 16_000), results, usage: snapshotUsage(runUsage) }
+      return { mode: executionMode, status, answer: answer.slice(0, 16_000), results, usage: snapshotUsage(runUsage) }
     },
   }
+}
+
+function executionModeLabel(mode) {
+  return EXECUTION_MODE_LABELS[mode] ?? EXECUTION_MODE_LABELS.auto
+}
+
+function normalizeExecutionMode(value) {
+  return EXECUTION_MODES.includes(value) ? value : 'auto'
+}
+
+function executionModeRecordKey(sessionId) {
+  return Buffer.from(String(sessionId)).toString('base64url')
+}
+
+function cachedExecutionMode(runtime, sessionId) {
+  if (sessionId === undefined || sessionId === null) return 'auto'
+  const mode = runtime?.executionModes?.get(String(sessionId))
+  return mode === undefined ? 'auto' : normalizeExecutionMode(mode)
+}
+
+function executionModeAllows(mode, toolName) {
+  const required = EXECUTION_MODE_TOOL[normalizeExecutionMode(mode)]
+  return required === undefined || required === toolName
+}
+
+function executionModeDenialMessage(mode, toolName) {
+  const normalized = normalizeExecutionMode(mode)
+  const required = EXECUTION_MODE_TOOL[normalized]
+  if (required === undefined) return ''
+  return `当前执行模式为「${executionModeLabel(normalized)}」，只允许使用 ${required}；${toolName} 已被拒绝。请改用 ${required}，或让用户在输入框上方切换执行模式。`
+}
+
+async function executionModeDomain(ctx, runtime) {
+  if (runtime === undefined) return undefined
+  if (runtime.modeDomain !== undefined) return runtime.modeDomain
+  if (runtime.modeDomainPromise !== undefined) return await runtime.modeDomainPromise
+  const facility = ctx.get?.('storageDomain')
+  if (facility === undefined || typeof facility.open !== 'function') return undefined
+  runtime.modeDomainPromise = Promise.resolve()
+    .then(() => facility.open(EXECUTION_MODE_DOMAIN_SPEC))
+    .then(domain => {
+      runtime.modeDomain = domain
+      return domain
+    })
+    .catch(error => {
+      ctx.logger?.warn?.(`[model-roles] Could not open execution mode storage: ${errorMessage(error)}`)
+      runtime.modeDomainPromise = undefined
+      return undefined
+    })
+  return await runtime.modeDomainPromise
+}
+
+async function loadExecutionMode(ctx, runtime, sessionId) {
+  if (runtime === undefined || sessionId === undefined || sessionId === null || sessionId === '') return 'auto'
+  const key = String(sessionId)
+  if (runtime.executionModes.has(key)) return runtime.executionModes.get(key)
+  if (runtime.executionModeLoads.has(key)) return await runtime.executionModeLoads.get(key)
+  const task = (async () => {
+    const domain = await executionModeDomain(ctx, runtime)
+    if (domain === undefined) return 'auto'
+    let mode = 'auto'
+    try {
+      const record = domain.table('session_modes').get(executionModeRecordKey(key))
+      if (record !== undefined && record !== null) mode = normalizeExecutionMode(record.mode)
+    } catch (error) {
+      ctx.logger?.warn?.(`[model-roles] Could not read the saved execution mode: ${errorMessage(error)}`)
+    }
+    runtime.executionModes.set(key, mode)
+    return mode
+  })()
+  runtime.executionModeLoads.set(key, task)
+  try {
+    return await task
+  } finally {
+    runtime.executionModeLoads.delete(key)
+  }
+}
+
+async function saveExecutionMode(ctx, runtime, sessionId, mode) {
+  if (!EXECUTION_MODES.includes(mode)) {
+    throw httpError(400, `Unsupported execution mode: ${String(mode)}.`, 'invalid_execution_mode')
+  }
+  const normalized = normalizeExecutionMode(mode)
+  const domain = await executionModeDomain(ctx, runtime)
+  if (domain !== undefined) {
+    try {
+      await domain.table('session_modes').put(executionModeRecordKey(sessionId), { mode: normalized })
+    } catch (error) {
+      throw httpError(503, `Could not save the execution mode: ${errorMessage(error)}`, 'execution_mode_storage_failed')
+    }
+  }
+  runtime.executionModes.set(String(sessionId), normalized)
+  return normalized
+}
+
+async function requireExecutionModeAllow(ctx, runtime, agent, toolName) {
+  const mode = await loadExecutionMode(ctx, runtime, agent?.id)
+  if (!executionModeAllows(mode, toolName)) {
+    throw new Error(executionModeDenialMessage(mode, toolName))
+  }
+  return mode
+}
+
+function executionModeSystemPrompt(mode) {
+  const normalized = normalizeExecutionMode(mode)
+  const label = executionModeLabel(normalized)
+  if (normalized === 'single') {
+    return `[多模型分工执行模式]\n本会话当前执行模式：${label}（持续生效，直到用户切换）。\n后续每次委派都必须使用 delegate_task；不得调用 delegate_tasks 或 run_mission，它们会被拒绝。切换模式前已经开始的委派不会被打断。`
+  }
+  if (normalized === 'batch') {
+    return `[多模型分工执行模式]\n本会话当前执行模式：${label}（持续生效，直到用户切换）。\n后续每次委派都必须使用 delegate_tasks；调用前先列出任务列表和每个任务的 depends_on（没有依赖时为空数组），再调用该工具。不得调用 delegate_task 或 run_mission，它们会被拒绝。`
+  }
+  if (normalized === 'mission') {
+    return `[多模型分工执行模式]\n本会话当前执行模式：${label}（持续生效，直到用户切换）。\n后续每次委派都必须使用 run_mission，由它内部规划 DAG；不得拆成 delegate_task 或 delegate_tasks，它们会被拒绝。`
+  }
+  return `[多模型分工执行模式]\n本会话当前执行模式：自动（持续生效，直到用户切换）。\n你可以根据任务自行选择 delegate_task、delegate_tasks 或 run_mission。每次委派结果开头会回显本次模式；自动模式还会回显实际使用的工具。`
+}
+
+function annotateExecutionModeTool(tool, mode) {
+  if (tool === null || tool === undefined || !DELEGATION_TOOL_NAMES.includes(tool.name)) return tool
+  const normalized = normalizeExecutionMode(mode)
+  const label = executionModeLabel(normalized)
+  const required = EXECUTION_MODE_TOOL[normalized]
+  let note
+  if (normalized === 'auto') note = '当前为自动模式：本工具可自由选择。'
+  else if (required === tool.name) {
+    note = normalized === 'batch'
+      ? `当前模式「${label}」允许调用本工具；调用前先列出任务列表和每个任务的 depends_on（没有依赖时为空数组）。`
+      : `当前模式「${label}」允许调用本工具。`
+  }
+  else note = `当前模式「${label}」不允许调用本工具；请改用 ${required}，否则调用会被拒绝。`
+  return { ...tool, description: `${tool.description}\n\n[当前执行模式：${label}。${note}]` }
+}
+
+function appendExecutionModePrompt(system, mode) {
+  const extra = executionModeSystemPrompt(mode)
+  return typeof system === 'string' && system !== '' ? `${system}\n\n${extra}` : extra
+}
+
+function executionModeResultPrefix(mode, toolName) {
+  const normalized = normalizeExecutionMode(mode)
+  return normalized === 'auto'
+    ? `本次模式：${executionModeLabel(normalized)}（实际工具：${toolName}）`
+    : `本次模式：${executionModeLabel(normalized)}`
 }
 
 function currentModelSelection(agent) {
@@ -2428,12 +3515,25 @@ function createVirtualAdapter(ctx, config, runtime) {
         return
       }
       let usageBlock
+      let executionMode = 'auto'
+      if (options.sessionId !== undefined && options.sessionId !== null) {
+        try {
+          executionMode = await loadExecutionMode(ctx, runtime, options.sessionId)
+        } catch (error) {
+          ctx.logger?.warn?.(`[model-roles] Could not resolve the execution mode: ${errorMessage(error)}`)
+        }
+      }
+      const upstreamOptions = {
+        ...options,
+        provider: primary.provider,
+        model: primary.model,
+        system: appendExecutionModePrompt(options.system, executionMode),
+      }
+      if (Array.isArray(options.tools)) {
+        upstreamOptions.tools = options.tools.map(tool => annotateExecutionModeTool(tool, executionMode))
+      }
       try {
-        for await (const chunk of ctx.llm.stream({
-          ...options,
-          provider: primary.provider,
-          model: primary.model,
-        })) {
+        for await (const chunk of ctx.llm.stream(upstreamOptions)) {
           if (chunk?.type === 'usage') usageBlock = chunk.usage
           yield chunk
         }
@@ -2471,8 +3571,13 @@ export function apply(ctx, config) {
     deferredUsageChildren: new Set(),
     countedChildren: new Set(),
     toolNames: [],
+    executionModes: new Map(),
+    executionModeLoads: new Map(),
+    modeDomain: undefined,
+    modeDomainPromise: undefined,
   }
-  const roles = normalizeConfig(config).roles
+  const normalizedConfig = normalizeConfig(config)
+  const roles = normalizedConfig.roles
   const definitions = []
   if (roles.worker.provider && roles.worker.model) {
     definitions.push(delegateTaskTool(ctx, config, runtime))
@@ -2482,7 +3587,9 @@ export function apply(ctx, config) {
   if (roles.vision.provider && roles.vision.model) {
     definitions.push(analyzeImageTool(ctx, config, runtime))
   }
-  if (roles.image.providerId && roles.image.model) {
+  const imageProvider = normalizedConfig.imageProviders
+    .find(provider => provider.id === roles.image.providerId)
+  if (imageProvider !== undefined && imageProvider.model === roles.image.model) {
     definitions.push(generateImageTool(ctx, config, runtime))
   }
   const toolNames = definitions.map(definition => definition.name)
@@ -2556,8 +3663,16 @@ export function apply(ctx, config) {
       if (!toolNames.includes(execution.name)) return undefined
       const allowed = runtime.workerAllowances.get(execution.agent?.id)
       if (allowed?.has(execution.name)) return undefined
-      if (isVirtualModelSelection(currentModelSelection(execution.agent))) return undefined
-      return `This tool is available only when this chat uses the "${VIRTUAL_MODEL_NAME}" model. Select it in the model picker first.`
+      if (!isVirtualModelSelection(currentModelSelection(execution.agent))) {
+        return `This tool is available only when this chat uses the "${VIRTUAL_MODEL_NAME}" model. Select it in the model picker first.`
+      }
+      if (DELEGATION_TOOL_NAMES.includes(execution.name)) {
+        const mode = cachedExecutionMode(runtime, execution.agent?.id)
+        if (!executionModeAllows(mode, execution.name)) {
+          return executionModeDenialMessage(mode, execution.name)
+        }
+      }
+      return undefined
     })
     const disposeRoute = ctx.webServer.register({
       kind: 'prefix',
@@ -2593,10 +3708,19 @@ export function apply(ctx, config) {
     runtime.startedChildren.clear()
     runtime.deferredUsageChildren.clear()
     runtime.countedChildren.clear()
+    const modeDomainPromise = runtime.modeDomainPromise
+    if (modeDomainPromise !== undefined) {
+      void modeDomainPromise.then(domain => domain?.close?.()).catch(() => {})
+    }
   })
 
   for (const agent of ctx.agents.list()) {
     setToolsEnabled(agent, isVirtualModelSelection(currentModelSelection(agent)))
+    if (agent?.session?.header?.parentSession === undefined) {
+      void loadExecutionMode(ctx, runtime, agent.id).catch(error => {
+        ctx.logger?.warn?.(`[model-roles] Could not load the execution mode: ${errorMessage(error)}`)
+      })
+    }
   }
   ctx.on('agent/created', ({ agent, source }) => {
     const parentSession = agent?.session?.header?.parentSession
@@ -2622,6 +3746,11 @@ export function apply(ctx, config) {
       }
     } else {
       setToolsEnabled(agent, isVirtualModelSelection(selection))
+    }
+    if (parentSession === undefined) {
+      void loadExecutionMode(ctx, runtime, agent.id).catch(error => {
+        ctx.logger?.warn?.(`[model-roles] Could not load the execution mode: ${errorMessage(error)}`)
+      })
     }
     if (source === 'resume' && parentSession === undefined) runtime.resumeCandidates.add(agent.id)
   })
@@ -2661,6 +3790,9 @@ export function apply(ctx, config) {
     if (isVirtualModelSelection(selection)) {
       runtime.resumeCandidates.delete(session.id)
       runtime.dismissedResume.delete(session.id)
+      void loadExecutionMode(ctx, runtime, session.id).catch(error => {
+        ctx.logger?.warn?.(`[model-roles] Could not load the execution mode: ${errorMessage(error)}`)
+      })
     }
     if (defaultModel === undefined) return
     if (!isVirtualModelSelection(selection)) {

@@ -11,6 +11,23 @@
 - 这是一个按会话生效的选择，不会替换保存的默认模型：DSH 通常会记住最近选择的模型，插件会在选中「多模型分工」时把默认模型保持为之前的普通模型。
 - 通过 `delegate_task` 启动的子代理使用显式指定的执行模型，不会自动带上角色工具；`delegate_tasks` / `run_mission` 可以通过任务的 `needs_vision`、`needs_image_gen` 只为对应 worker 开放识图或生图工具。
 
+## 执行模式
+
+当前会话选中「多模型分工」时，输入框上方会显示 **执行模式** 控件；切回普通模型后控件隐藏。模式是会话级、持续生效的状态：切换后立即对后续委派生效，不需要重开会话；如果切换发生在委派执行中途，已经开始的委派会继续完成，只有之后的委派使用新模式。
+
+| 模式 | 后续委派行为 |
+| --- | --- |
+| 自动（默认） | 主力模型自行选择 `delegate_task`、`delegate_tasks` 或 `run_mission`。 |
+| 单任务 | 只允许 `delegate_task`；`delegate_tasks` 和 `run_mission` 会被拒绝。 |
+| 批量委派 | 只允许 `delegate_tasks`；主力模型需要先列出任务列表和每个任务的 `depends_on`（没有依赖时为空数组），再调用工具。`delegate_task` 和 `run_mission` 会被拒绝。 |
+| 任务模式 | 只允许 `run_mission`，由它内部规划任务 DAG；`delegate_task` 和 `delegate_tasks` 会被拒绝。 |
+
+约束优先使用会话级系统提示，并在主模型收到的工具描述末尾标注当前模式是否允许该工具；不会直接隐藏其他委派工具。如果主模型仍调用当前模式不允许的工具，插件会在工具守卫和工具执行入口处拒绝，并返回明确原因，不会静默执行。
+
+每次委派工具结果的开头都会带上「本次模式：xxx」。自动模式下还会回显实际使用的工具，例如「本次模式：自动（实际工具：delegate_task）」。
+
+模式按会话 ID 持久化在 DSH `storageDomain` 的 `dsh_multi_model_roles` 域（表 `session_modes`），恢复会话时恢复上次选中的模式。切回普通模型不会删除该记录，再次选中「多模型分工」时会继续使用。如果当前 profile 没有可用的 `storageDomain`，模式只在当前 DSH 进程内保留。
+
 ## 设置位置
 
 打开 **设置 → 模型**，页面底部的 **多模型分工** 区域提供四个角色：
@@ -67,22 +84,32 @@
 
 ### 添加生图 API
 
-在同一个区域填写显示名称、接口类型、地址、模型名和 API Key（本地无鉴权接口可以留空）。接口类型有两种：
+在同一个区域填写显示名称、接口类型、地址、模型名和 API Key（本地无鉴权接口可以留空）。接口类型有三种：
 
 - **OpenAI Images**：填写 Base URL（例如 `https://api.openai.com/v1`），插件会在后面追加 `/images/generations`。
 - **自定义厂家**：填写完整的接口地址；可设置认证请求头（默认 `Authorization`）和 Key 前缀（默认 `Bearer`）。例如厂商要求 `X-API-Key` 请求头且只发送原始 Key 时，把请求头填为 `X-API-Key`，前缀留空。
+- **ComfyUI**：填写 ComfyUI 服务器根地址（例如 `http://127.0.0.1:8188`）。不需要模型名，改为填写 API 格式的工作流 JSON、提示词注入路径（例如 `6.inputs.text`），以及可选的负面提示词路径、输出节点 ID、参考图 / 蒙版注入路径、轮询间隔和最长等待时间。
 
-两种类型都以 JSON 发送 `model`、`prompt`、`n` 和可选的 `size`，都要求响应为 `data[0].b64_json` 或 `data[0].url`。因此「自定义厂家」适配的是自定义地址、认证方式但保持 OpenAI Images JSON 形式的生产接口；不包含 multipart、异步任务轮询或 ComfyUI 工作流。
+OpenAI Images 和自定义厂家还支持以下选项：
+
+- **请求格式**：`JSON` 或 `multipart/form-data`。JSON 发送 `model`、`prompt`、`n: 1` 和可选的 `size`；multipart 使用同名表单字段。两种格式的响应解析相同。
+- **异步任务轮询**：开启后，提交响应当作任务信息处理，从 `task_id`、`taskId`、`job_id`、`request_id`、`id` 等常见字段读取任务 id，再按填写的轮询地址模板用 GET 查询。模板必须包含 `{taskId}`，可配置轮询间隔（0.25-300 秒，默认 2 秒）和最长等待（1-3600 秒，默认 300 秒）。轮询响应状态为 `success`、`completed`、`done` 等时按成功处理，`failed`、`error`、`cancelled` 等时按失败处理；最终图片从轮询响应的图片字段解析。网络错误、429 和 5xx 会在到达最长等待前继续重试，其他 HTTP 错误会立即失败。
+- **参考图**：开启后，`generate_image` 可以接收 `reference_image` 和 `mask`。multipart 以 `image`、`mask` 文件字段发送；JSON 以两个 data URL 字段发送。
+
+响应格式兼容以下常见形状：`data[0].b64_json`、`data[0].url`、`data[0].image`、`images[0]`、`output` / `result` 数组，以及直接返回图片字节。图片内容可以是 base64、data URL 或 http(s) 地址。
+
+ComfyUI 类型会把提示词写入配置的注入路径，如有 `negative_prompt` 则写入负面提示词路径；配置了参考图 / 蒙版路径时，`generate_image` 会先把文件上传到 `/upload/image`，再把返回的文件名注入对应路径。提交到 `/prompt` 后按间隔轮询 `/history/<prompt_id>`，从所选输出节点（或第一个含图片的输出节点）取图片信息，并通过 `/view` 下载。`size` 参数对 ComfyUI 不生效。
 
 插件保存 Base URL 和模型元数据，并把 API Key 写入 DSH 的 credentials 记录。API Key 只可写入，之后界面只显示是否已设置。
 
 ### 测试连接
 
-保存生图 API 后，每个条目旁会出现 **测试连接**。点击后插件会用当前保存的接口类型、地址、模型和 API Key 实际发送一次生图请求，并检查返回的数据是否为可识别的 PNG、JPEG、WebP 或 GIF 图片。
+保存生图 API 后，每个条目旁会出现 **测试连接**。点击后插件会用当前保存的接口类型、地址、模型、认证和请求设置实际发送一次生图请求（异步接口会等待轮询结束，ComfyUI 会运行工作流并等待 `/history`），并检查返回的数据是否为可识别的 PNG、JPEG、WebP 或 GIF 图片。
 
 - 成功时显示生成图片的类型、字节数和耗时。
-- 失败时显示接口返回的原因；若错误文本中出现 API Key，会被替换为 `[REDACTED]`。
-- 测试请求不会把图片写入工作区，但仍会产生一次真实生图请求的费用，也要求服务商接受插件的默认测试提示词与默认尺寸（不传 `size`）。
+- 失败时显示失败阶段和接口返回的原因。阶段包括：网络不通、鉴权失败（401/403）、接口或协议不匹配（404/405/415 或非 JSON 响应）、返回格式不符（JSON 中没有可识别的图片）、请求超时、服务商返回错误、配置不完整、图片下载失败。
+- 若错误文本中出现 API Key，会被替换为 `[REDACTED]`；过长的服务商原文会被截断。
+- 测试请求不会把图片写入工作区，但仍会产生一次真实生图请求的费用，也要求服务商接受插件的默认测试提示词与默认尺寸（不传 `size`）；如果接口必须携带参考图或特定尺寸，测试可能失败。
 - 按钮旁会提示「将发送真实请求，可能产生少量费用」，失败时展示服务商返回的错误原文（已脱敏并限制长度）。
 
 ## 模型工具
@@ -121,7 +148,9 @@
 
 ### `generate_image`
 
-参数是提示词，可选输出文件名和 `size`。OpenAI Images 类型会向配置的 `Base URL` 拼接 `/images/generations`；自定义厂家类型直接向填写的完整接口地址发起请求，并使用该接口配置的认证请求头和 Key 前缀。支持响应中的 `data[0].b64_json` 与 `data[0].url`；返回的图片必须是 PNG、JPEG、WebP 或 GIF。
+参数是提示词，可选输出文件名、`size`、`negative_prompt`、`reference_image` 和 `mask`。`negative_prompt` 只用于配置了负面提示词路径的 ComfyUI 工作流；`reference_image` 和 `mask` 是当前工作区内的相对路径，需要接口声明支持参考图（非 ComfyUI 类型）或配置了对应的 ComfyUI 注入路径。
+
+OpenAI Images 类型会向配置的 `Base URL` 拼接 `/images/generations`；自定义厂家类型直接向填写的完整接口地址发起请求，并使用该接口配置的认证请求头和 Key 前缀。两者按配置使用 JSON 或 multipart 请求，可开启异步轮询。ComfyUI 类型向 `/prompt` 提交工作流 JSON，按需上传参考图 / 蒙版，轮询 `/history` 并从 `/view` 取图。响应支持 `data[0].b64_json`、`data[0].url`、`data[0].image`、`images[0]`、`output` / `result` 数组或直接图片字节；返回的图片必须是 PNG、JPEG、WebP 或 GIF。
 
 默认保存到 `generated-images/image-<时间>-<随机值>`，扩展名跟随实际返回的图片类型。也可以给出工作区内的相对路径；插件拒绝覆盖已存在的文件，也拒绝写出工作区。
 
@@ -129,6 +158,8 @@
 
 - 这个插件是编排层，不是新的 Agent 运行时；子代理、工具执行、模型目录和凭证都复用 DSH。
 - 功能是模型列表里的一个可选模型，默认不改变普通单模型聊天的工具列表。
+- 执行模式只约束 `delegate_task`、`delegate_tasks`、`run_mission` 三个委派工具，不限制识图或生图工具；它依赖会话级系统提示与工具守卫，不修改工具注册列表。模式记录按会话保存，切回普通模型后控件隐藏但记录保留。
 - 它面向 DSH 0.3.0-rc.4 编写，已发布到 npm（`dsh-multi-model-roles`）。
-- 插件不提供 ComfyUI / Stable Diffusion WebUI 适配器；自定义厂家类型仍使用 OpenAI Images 形状的 JSON 请求和响应。
+- ComfyUI 适配基于工作流 JSON 和其 HTTP 接口（`/prompt`、`/history`、`/view`、`/upload/image`）；插件不生成工作流、不管理 ComfyUI 的节点或模型，也不使用 WebSocket 读取实时进度。`size` 对 ComfyUI 不生效，分辨率由工作流决定。
+- 异步轮询假设任务 id 出现在提交响应的 `task_id`、`taskId`、`job_id`、`request_id`、`id` 等常见字段，最终图片出现在轮询响应的兼容图片字段中；不满足这一形状的厂商需要调整接口或改用 ComfyUI 工作流。OpenAI Images 和自定义厂家的基础请求字段固定为 `model`、`prompt`、`n`、可选 `size`、可选 `image` / `mask`，不接受任意自定义 JSON 模板。
 - 主力模型不会被自动替换或强制切回；失败结果只作为工具结果返回，由主代理决定下一步。
