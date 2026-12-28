@@ -2386,20 +2386,6 @@ function generateImageTool(ctx, config, runtime) {
   }
 }
 
-const WORKER_OUTPUT_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['summary', 'findings', 'changedFiles', 'tests', 'confidence', 'blockers'],
-  properties: {
-    summary: { type: 'string' },
-    findings: { type: 'array', items: { type: 'string' } },
-    changedFiles: { type: 'array', items: { type: 'string' } },
-    tests: { type: 'array', items: { type: 'string' } },
-    confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
-    blockers: { type: 'array', items: { type: 'string' } },
-  },
-}
-
 const BATCH_TASK_RESULT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -2752,15 +2738,13 @@ function skippedTaskResult(task, failedDependency, dependencyResult) {
 
 function completedTaskResult(task, result) {
   const fallbackText = textFromContentBlocks(result.output)
-  let payload = result.structured
-  let structured = payload !== undefined
-  if (!structured) {
-    try {
-      payload = parseJsonObject(fallbackText)
-      structured = true
-    } catch {
-      payload = undefined
-    }
+  let payload
+  let structured = false
+  try {
+    payload = parseJsonObject(fallbackText)
+    structured = true
+  } catch {
+    payload = undefined
   }
   return taskResultObject(task, {
     status: 'completed',
@@ -2787,7 +2771,7 @@ function buildWorkerPrompt(task, dependencies) {
     `# Task: ${task.description} (id: ${task.id})`,
     task.prompt,
     dependencyBlock,
-    `## Working rules\n- Work only on this task. Do not delegate further.\n- Respect existing project conventions and verify your work when possible.\n${toolNotes.join('\n')}${toolNotes.length > 0 ? '\n' : ''}- Return a single JSON object matching the required output schema: summary, findings, changedFiles, tests, confidence, blockers. Use empty arrays when a field does not apply and do not wrap the JSON in prose.`,
+    `## Working rules\n- Work only on this task. Do not delegate further.\n- Respect existing project conventions and verify your work when possible.\n${toolNotes.join('\n')}${toolNotes.length > 0 ? '\n' : ''}- In your final reply, return a single JSON object with the fields summary, findings, changedFiles, tests, confidence, and blockers. Set confidence to high, medium, or low, use empty arrays when a field does not apply, and do not wrap the JSON in prose.`,
   ].filter(Boolean).join('\n\n')
 }
 
@@ -2823,7 +2807,6 @@ async function runWorkerTask(ctx, parent, worker, task, dependencies, signal, ru
         model: worker.model,
         ...(worker.reasoningEffort === '' ? {} : { reasoningEffort: worker.reasoningEffort }),
       },
-      outputSchema: WORKER_OUTPUT_SCHEMA,
       maxDepth: delegationMaxDepth(ctx),
       signal: controller.signal,
       delivery: 'caller',
@@ -3075,7 +3058,7 @@ Rules:
 - Avoid two parallel tasks editing the same files. Prefer one writer task when correctness requires serial changes.
 - Set needs_vision to true only when the task needs analyze_image and the vision tool is available. Set needs_image_gen to true only when the task needs generate_image and the image-generation tool is available.
 - Every task prompt must include goal, context, relevant paths or discovery instructions, constraints, and what to verify before reporting back.
-- Leave timeout_ms out unless a task needs a different timeout; the configured default is ${limits.taskTimeoutMs} ms. Workers respond with the structured output schema automatically.
+- Leave timeout_ms out unless a task needs a different timeout; the configured default is ${limits.taskTimeoutMs} ms. Workers return their result as a JSON object in their final reply.
 - Do not include markdown fences or any text outside the JSON object.`
 }
 

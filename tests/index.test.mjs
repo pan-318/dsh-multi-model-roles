@@ -23,6 +23,21 @@ const PNG = Buffer.from(
   'hex',
 )
 
+const workerPayload = (overrides = {}) => ({
+  summary: 'done',
+  findings: [],
+  changedFiles: [],
+  tests: [],
+  confidence: 'high',
+  blockers: [],
+  ...overrides,
+})
+
+const workerOutput = (payload = workerPayload()) => [{
+  type: 'text',
+  text: JSON.stringify(payload),
+}]
+
 function createHarness(config, overrides = {}) {
   const definitions = new Map()
   const routes = []
@@ -196,15 +211,7 @@ function createHarness(config, overrides = {}) {
           childId: `child-${activations.length}`,
           result: Promise.resolve({
             stopReason: 'completed',
-            output: [{ type: 'text', text: 'done' }],
-            structured: {
-              summary: 'done',
-              findings: [],
-              changedFiles: [],
-              tests: [],
-              confidence: 'high',
-              blockers: [],
-            },
+            output: workerOutput(),
           }),
           dispose: async () => {},
         }
@@ -1512,15 +1519,12 @@ test('delegate_tasks runs independent workers in parallel, respects dependencies
           events.push(`end:${description}`)
           resolve({
             stopReason: 'completed',
-            output: [],
-            structured: {
+            output: workerOutput(workerPayload({
               summary: `done ${description}`,
               findings: [`finding ${description}`],
               changedFiles: [`file-${id}.js`],
               tests: ['unit'],
-              confidence: 'high',
-              blockers: [],
-            },
+            })),
           })
         }, 20)),
         dispose: async () => { disposed += 1 },
@@ -1550,7 +1554,7 @@ test('delegate_tasks runs independent workers in parallel, respects dependencies
   assert.match(taskC.prompt[0].text, /done B/)
   assert.ok(harness.activations.every(activation => activation.delivery === 'caller'))
   assert.ok(harness.activations.every(activation => activation.agentOptions.reasoningEffort === 'high'))
-  assert.ok(harness.activations.every(activation => activation.outputSchema !== undefined))
+  assert.ok(harness.activations.every(activation => !('outputSchema' in activation)))
   assert.equal(disposed, 3)
 })
 
@@ -1579,15 +1583,7 @@ test('delegate_tasks marks failures, skips dependent tasks, and continues indepe
         name: 'worker-ok',
         result: Promise.resolve({
           stopReason: 'completed',
-          output: [],
-          structured: {
-            summary: 'done',
-            findings: [],
-            changedFiles: [],
-            tests: [],
-            confidence: 'high',
-            blockers: [],
-          },
+          output: workerOutput(),
         }),
         dispose: async () => {},
       }
@@ -1741,15 +1737,7 @@ test('run_mission plans with the primary model, delegates a DAG, and synthesizes
       name: `worker-${request.label}`,
       result: Promise.resolve({
         stopReason: 'completed',
-        output: [],
-        structured: {
-          summary: `done ${request.label}`,
-          findings: [],
-          changedFiles: [],
-          tests: [],
-          confidence: 'high',
-          blockers: [],
-        },
+        output: workerOutput(workerPayload({ summary: `done ${request.label}` })),
       }),
       dispose: async () => {},
     }),
@@ -1940,15 +1928,7 @@ test('batch failures distinguish retryable and fatal outcomes and explain skips'
         ? { stopReason: 'error', output: [], diagnostic: diagnostics[request.label] }
         : {
           stopReason: 'completed',
-          output: [],
-          structured: {
-            summary: 'done',
-            findings: [],
-            changedFiles: [],
-            tests: [],
-            confidence: 'high',
-            blockers: [],
-          },
+          output: workerOutput(),
         }),
       dispose: async () => {},
     }),
@@ -2025,15 +2005,7 @@ test('worker session token usage is folded into task and batch summaries', async
       childId: 'worker-1',
       result: Promise.resolve({
         stopReason: 'completed',
-        output: [],
-        structured: {
-          summary: 'done',
-          findings: [],
-          changedFiles: [],
-          tests: [],
-          confidence: 'high',
-          blockers: [],
-        },
+        output: workerOutput(),
       }),
       dispose: async () => {},
     }),
@@ -2101,15 +2073,7 @@ test('task flags whitelist only the requested role tool for that worker', async 
         childId: id,
         result: Promise.resolve({
           stopReason: 'completed',
-          output: [],
-          structured: {
-            summary: 'done',
-            findings: [],
-            changedFiles: [],
-            tests: [],
-            confidence: 'high',
-            blockers: [],
-          },
+          output: workerOutput(),
         }),
         dispose: async () => {},
       }
@@ -2420,15 +2384,7 @@ test('switching execution mode mid-delegation does not interrupt the running bat
   assert.match(harness.guards[0]({ name: 'delegate_tasks', agent: harness.lead }), /只允许使用 run_mission/)
   resolveResult({
     stopReason: 'completed',
-    output: [],
-    structured: {
-      summary: 'done',
-      findings: [],
-      changedFiles: [],
-      tests: [],
-      confidence: 'high',
-      blockers: [],
-    },
+    output: workerOutput(),
   })
   const result = await execution
   assert.equal(result.mode, 'batch')

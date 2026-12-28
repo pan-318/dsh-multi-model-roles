@@ -159,7 +159,7 @@ OpenAI Images 类型会向配置的 `Base URL` 拼接 `/images/generations`；�
 - 这个插件是编排层，不是新的 Agent 运行时；子代理、工具执行、模型目录和凭证都复用 DSH。
 - 功能是模型列表里的一个可选模型，默认不改变普通单模型聊天的工具列表。
 - 执行模式只约束 `delegate_task`、`delegate_tasks`、`run_mission` 三个委派工具，不限制识图或生图工具；它依赖会话级系统提示与工具守卫，不修改工具注册列表。模式记录按会话保存，切回普通模型后控件隐藏但记录保留。
-- 它面向 DSH 0.3.0-rc.4 编写，已发布到 npm（`dsh-multi-model-roles`）。
+- 它面向 DSH 0.4.0-rc.1 编写，已发布到 npm（`dsh-multi-model-roles`）。
 - ComfyUI 适配基于工作流 JSON 和其 HTTP 接口（`/prompt`、`/history`、`/view`、`/upload/image`）；插件不生成工作流、不管理 ComfyUI 的节点或模型，也不使用 WebSocket 读取实时进度。`size` 对 ComfyUI 不生效，分辨率由工作流决定。
 - 异步轮询假设任务 id 出现在提交响应的 `task_id`、`taskId`、`job_id`、`request_id`、`id` 等常见字段，最终图片出现在轮询响应的兼容图片字段中；不满足这一形状的厂商需要调整接口或改用 ComfyUI 工作流。OpenAI Images 和自定义厂家的基础请求字段固定为 `model`、`prompt`、`n`、可选 `size`、可选 `image` / `mask`，不接受任意自定义 JSON 模板。
 - 主力模型不会被自动替换或强制切回；失败结果只作为工具结果返回，由主代理决定下一步。
